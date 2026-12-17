@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
@@ -37,10 +38,10 @@ from core.models.drawing import DrawingDocument, Projection, Units
 from core.models.recipe import PartFamily
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.1.0-m1"
+APP_VERSION = "0.2.0"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
-DIM_COLUMNS = ["Text", "Value", "Tolerance", "Nominal used", "Source view", "Confidence", "Used by"]
+DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for"]
 
 
 class _LogBridge(QObject, logging.Handler):
@@ -58,6 +59,26 @@ class _LogBridge(QObject, logging.Handler):
             self.message.emit(self.format(record), record.levelno)
         except RuntimeError:  # widget already destroyed at shutdown
             pass
+
+
+class _ImageLabel(QLabel):
+    """Shows a picture scaled to fit, keeping its aspect ratio."""
+
+    def __init__(self, text: str) -> None:
+        super().__init__(text)
+        self._pix = None
+
+    def set_image(self, pix) -> None:
+        self._pix = pix
+        self._fit()
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._fit()
+
+    def _fit(self) -> None:
+        if self._pix is not None and not self._pix.isNull():
+            self.setPixmap(self._pix.scaled(self.size() * 0.98, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
 
 class MainWindow(QMainWindow):
@@ -88,9 +109,10 @@ class MainWindow(QMainWindow):
         self.drawing_view = DrawingView()
         self.drawing_view.spanClicked.connect(self._on_span_clicked)
         self.tabs.addTab(self.drawing_view, "Drawing")
-        placeholder = QLabel("3D viewer arrives in milestone M3 (revolved-part builder).")
-        placeholder.setAlignment(Qt.AlignCenter)
-        self.tabs.addTab(placeholder, "3D Model")
+        self.model_view = _ImageLabel("Convert the drawing (File → Convert to STEP…) to see the 3D model here.")
+        self.model_view.setAlignment(Qt.AlignCenter)
+        self.model_view.setMinimumSize(200, 200)
+        self.tabs.addTab(self.model_view, "3D Model")
         self.setCentralWidget(self.tabs)
 
     def _build_left_dock(self) -> None:
@@ -102,7 +124,7 @@ class MainWindow(QMainWindow):
         for fam in PartFamily:
             self.family_combo.addItem(fam.value.replace("_", " ").title(), fam)
         self.family_combo.setCurrentIndex(list(PartFamily).index(PartFamily.UNKNOWN))
-        self.family_combo.setToolTip("Automatic classification arrives in M2; you can set it by hand.")
+        self.family_combo.setToolTip("Set to Revolved when a section view is converted; you can set it by hand.")
         self.projection_combo = QComboBox()
         for p in Projection:
             self.projection_combo.addItem(p.value.replace("_", " ").title(), p)
@@ -265,13 +287,12 @@ class MainWindow(QMainWindow):
         self.convert_file(str(src), out, ref)
 
     def convert_file(self, src: str, out: str, ref: str | None = None, blocking: bool = False) -> None:
-        from core.pipeline import convert
 
         log.info("Converting %s → %s ...", Path(src).name, Path(out).name)
         if blocking:
-            self._on_converted(convert(src, out, ref))
+            self._on_converted(_convert_with_preview(src, out, ref))
             return
-        self._job = Job(convert, src, out, ref)
+        self._job = Job(_convert_with_preview, src, out, ref)
         self._job.worker.progress.connect(self.progress.setValue)
         self._job.worker.finished.connect(self._on_converted)
         self._job.worker.failed.connect(
@@ -291,6 +312,7 @@ class MainWindow(QMainWindow):
         import json
 
         self.last_conversion = res
+        self._show_conversion(res)
         rep = Path(res.step_path).with_suffix(".report.json")
         rep.write_text(json.dumps(res.report(), indent=2, default=str), encoding="utf-8")
         c = res.checks
@@ -301,11 +323,10 @@ class MainWindow(QMainWindow):
             f"Diameters: {', '.join(f'Ø{d:g}' for d in c.get('diameters', []))}   "
             f"Fillets: {', '.join(f'R{r:g}' for r in c.get('fillet_radii', []))}",
         ]
-        if "mass_kg" in c:
-            lines.append(
-                f"Mass: {c['mass_kg']:.4f} kg "
-                f"(title block {c.get('title_block_mass_kg', '–')} kg, {c.get('mass_diff_pct', 0):+.2f}%)"
-            )
+        if "mass_kg" in c and "title_block_mass_kg" in c:
+            lines.append(f"Mass: {c['mass_kg']:.4f} kg (title block {c['title_block_mass_kg']} kg, {c['mass_diff_pct']:+.2f}%)")
+        elif "mass_kg" in c:
+            lines.append(f"Mass: {c['mass_kg']:.4f} kg ({res.recipe.material})")
         if res.comparison:
             cm = res.comparison
             lines.append(
@@ -314,6 +335,8 @@ class MainWindow(QMainWindow):
             )
         lines.append(f"Time: {res.timings.get('total', 0):.1f} s")
         notes = res.recipe.revolved.notes if res.recipe.revolved else []
+        info = res.recipe.revolved.info if res.recipe.revolved else []
+        lines += info
         for line in lines:
             log.info(line)
         for n in notes:
@@ -321,6 +344,22 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "Conversion complete", "\n".join(lines) + ("\n\nPlease review:\n• " + "\n• ".join(notes) if notes else "")
         )
+
+    def _show_conversion(self, res) -> None:
+        """Model tab, part family, dimension 'Used for' column and tree after a conversion."""
+        from PySide6.QtGui import QPixmap
+
+        png = getattr(res, "preview_png", None)
+        if png and Path(png).exists():
+            self.model_view.set_image(QPixmap(str(png)))
+        self._set_combo(self.family_combo, res.recipe.family)
+        used = {d["text"]: d["used_for"] for d in res.dimension_use}
+        col = DIM_COLUMNS.index("Used for")
+        for r in range(self.dim_table.rowCount()):
+            item = self.dim_table.item(r, 0)
+            if item and item.text() in used:
+                self.dim_table.setItem(r, col, QTableWidgetItem(used[item.text()]))
+        self._populate_tree()
 
     def _cancel_job(self) -> None:
         if self._job:
@@ -407,9 +446,19 @@ class MainWindow(QMainWindow):
                     it.setForeground(1, LOW_CONFIDENCE)
                     it.setToolTip(1, "; ".join(f.message for f in tb.flags if f.field == key) or "Check this value")
             tbi.setExpanded(True)
-        QTreeWidgetItem(root, ["Views", "detected in M2"])
+        has_section = any(
+            re.match(r"^\s*SECT(?:ION)?\.?\s+([A-Z]{1,2})\s*-\s*\1\s*$", t.text, re.I)
+            for p in self.document.pages
+            for t in p.texts
+        )
+        QTreeWidgetItem(root, ["Views", "section view found" if has_section else "no section view label found"])
         QTreeWidgetItem(root, ["Dimensions", f"{self.dim_table.rowCount()} found (see Dimensions panel)"])
-        QTreeWidgetItem(root, ["Features", "built in M3"])
+        res = getattr(self, "last_conversion", None)
+        if res is not None and res.recipe.source_drawing == self.document.source_path and res.recipe.revolved:
+            faces = res.checks.get("faces", {})
+            QTreeWidgetItem(root, ["Model", "revolved, " + ", ".join(f"{n} {k}" for k, n in faces.items())])
+        else:
+            QTreeWidgetItem(root, ["Model", "not built yet"])
         root.setExpanded(True)
 
     def _populate_dims(self) -> None:
@@ -423,11 +472,11 @@ class MainWindow(QMainWindow):
                 self.dim_table.insertRow(r)
                 vals = [
                     d.text_override or "<>",
+                    "DXF dimension",
+                    "",
                     f"{d.measurement:.4f}" if d.measurement is not None else "",
+                    "stored value",
                     "",
-                    "",
-                    f"page {page.index + 1}",
-                    "DXF entity",
                     "",
                 ]
                 for c, v in enumerate(vals):
@@ -455,9 +504,9 @@ class MainWindow(QMainWindow):
                     pd.kind.value + (f" ×{pd.multiplier}" if pd.multiplier > 1 else ""),
                     pd.tol_text,
                     f"{pd.value:g}",
-                    f"page {page.index + 1}",
                     f"{d.confidence:.2f}",
                     ", ".join(tags),
+                    "",
                 ]
                 for c, v in enumerate(vals):
                     it = QTableWidgetItem(v)
@@ -556,3 +605,17 @@ class MainWindow(QMainWindow):
 
 def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _convert_with_preview(src, out, ref=None, progress=lambda p: None, cancelled=lambda: False):
+    """Worker-thread job: convert, then render a cut-away picture for the 3D Model tab."""
+    from core.export.preview import render_png
+    from core.pipeline import convert
+
+    res = convert(src, out, ref, progress=progress, cancelled=cancelled)
+    try:
+        res.preview_png = render_png(res.solid, Path(out).with_suffix(".png"), size_px=(1000, 760))
+    except Exception:  # noqa: BLE001 - the picture is optional
+        log.exception("Preview render failed")
+        res.preview_png = None
+    return res

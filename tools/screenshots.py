@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication  # noqa: E402
 from app.main_window import MainWindow  # noqa: E402
 from app.themes import apply_theme  # noqa: E402
 from core.logging_setup import setup_logging  # noqa: E402
-from tests.sample_drawings import make_sample_dxf, make_sample_pdf  # noqa: E402
+from tests.sample_drawings import make_sample_dxf, make_sample_pdf, make_section_pdf  # noqa: E402
 
 
 def _window(app: QApplication, theme: str, drawing: Path) -> MainWindow:
@@ -23,38 +23,85 @@ def _window(app: QApplication, theme: str, drawing: Path) -> MainWindow:
     w.resize(1600, 950)
     w.show()
     w.open_file(str(drawing), blocking=True)
+    from PySide6.QtCore import Qt
+
+    w.resizeDocks([w.dock_dims, w.dock_project], [560, 300], Qt.Horizontal)
+    w.resizeDocks([w.dock_log], [170], Qt.Vertical)
     app.processEvents()
     w.drawing_view.fit()
     app.processEvents()
     return w
 
 
+def _with_dialog(app: QApplication, w: MainWindow, title: str, text: str):
+    """Window grab with the result dialog drawn on top, as the user sees it."""
+    from PySide6.QtGui import QPainter
+    from PySide6.QtWidgets import QMessageBox
+
+    box = QMessageBox(QMessageBox.Information, title, text, QMessageBox.Ok, w)
+    box.show()
+    app.processEvents()
+    shot = w.grab()
+    dlg = box.grab()
+    p = QPainter(shot)
+    p.drawPixmap((shot.width() - dlg.width()) // 2, (shot.height() - dlg.height()) // 2, dlg)
+    p.end()
+    box.close()
+    return shot
+
+
 def main() -> None:
+    from PySide6.QtWidgets import QMessageBox
+
+    from core.export.preview import render_png
+
     out = ROOT / "docs"
     out.mkdir(exist_ok=True)
     data = ROOT / "tests" / "data"
     data.mkdir(exist_ok=True)
     pdf, dxf = make_sample_pdf(data / "sample_bush.pdf"), make_sample_dxf(data / "sample_bush.dxf")
+    sec = make_section_pdf(data / "sample_flanged_bush.pdf")
     setup_logging()
     app = QApplication.instance() or QApplication([])
     QCoreApplication.setOrganizationName("DrawTo3D-screenshots")
 
+    # 1. Dimensioned section drawing: parsed dimensions in the table
+    w = _window(app, "light", sec)
+    w.grab().save(str(out / "app_dimensions_light.png"))
+
+    # 2. Convert to STEP: the result dialog over the window
+    shown: list[tuple[str, str]] = []
+    QMessageBox.information = staticmethod(lambda parent, title, text, *a, **k: shown.append((title, text)))
+    # a neutral folder so no personal path appears in the published images
+    shots = Path("C:/Users/Public/Documents/DrawTo3D")
+    shots.mkdir(parents=True, exist_ok=True)
+    step = shots / "sample_flanged_bush.step"
+    w.convert_file(str(sec), str(step), blocking=True)
+    w.tabs.setCurrentIndex(1)
+    app.processEvents()
+    _with_dialog(app, w, *shown[-1]).save(str(out / "app_convert_result.png"))
+    w.grab().save(str(out / "app_model_tab.png"))
+    solid = w.last_conversion.solid
+    w.close()
+
+    # 3. The generated solid (quarter cut-away; orange = cut faces)
+    render_png(solid, out / "model_cutaway.png", title="Generated STEP: flanged bush (quarter cut-away)")
+
+    # 4. Title-block zoom and DXF import (from M1)
     w = _window(app, "light", pdf)
-    w.grab().save(str(out / "m1_pdf_light.png"))
-    # Zoom into the title block and select the drawing-number value
     page = w.document.pages[0]
     idx = next(i for i, t in enumerate(page.texts) if t.text == "DT3-0042")
     w.drawing_view.resetTransform()
     w.drawing_view.scale(6, 6)
     w._on_span_clicked(idx)
     app.processEvents()
-    w.grab().save(str(out / "m1_titleblock_zoom.png"))
+    w.grab().save(str(out / "app_titleblock_zoom.png"))
     w.close()
 
     w = _window(app, "dark", dxf)
-    w.grab().save(str(out / "m1_dxf_dark.png"))
+    w.grab().save(str(out / "app_dxf_dark.png"))
     w.close()
-    for f in sorted(out.glob("m1_*.png")):
+    for f in sorted(out.glob("*.png")):
         print(f)
 
 

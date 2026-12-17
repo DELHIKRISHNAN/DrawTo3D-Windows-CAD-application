@@ -101,13 +101,6 @@ def make_sample_dxf(path: str | Path, insunits: int = 4) -> Path:
     return path
 
 
-if __name__ == "__main__":
-    out = Path(__file__).parent / "data"
-    out.mkdir(exist_ok=True)
-    print(make_sample_pdf(out / "sample_bush.pdf"))
-    print(make_sample_dxf(out / "sample_bush.dxf"))
-
-
 # --------------------------------------------------------------------------- section drawing
 # Flanged bush, drawn as a full section at 1:1 (axis horizontal), with stacked limits,
 # a Ø±tolerance, a chamfer callout and a radius callout. Ground truth half profile (z, r):
@@ -132,7 +125,8 @@ def make_section_pdf(path: str | Path, distort: float = 1.0) -> Path:
 
     doc = fitz.open()
     page = doc.new_page(width=297 * MM, height=210 * MM)
-    cx, ay = 150.0, 105.0  # z = 0 at x = cx, axis at y = ay
+    cx, ay = 170.0, 100.0  # section view: z = 0 at x = cx, axis at y = ay
+    ex = 80.0  # end view centre x
     T = SECTION_TRUTH
     zl, zr = -T["length"] / 2, T["length"] / 2
     zf = zl + T["flange"]
@@ -141,6 +135,7 @@ def make_section_pdf(path: str | Path, distort: float = 1.0) -> Path:
     def P(z, r, sign=1):
         return _p(cx + z * distort, ay - sign * r * distort)
 
+    # ---- outlines (0.5 mm)
     heavy = page.new_shape()
     for sg in (1, -1):
         # material loop of this half: flange OD with chamfer at z=zl, body OD, chamfer at zr
@@ -154,30 +149,91 @@ def make_section_pdf(path: str | Path, distort: float = 1.0) -> Path:
     # bore seen through the section: end-face edges run across the axis
     heavy.draw_line(P(zl, rb), P(zl, -rb))
     heavy.draw_line(P(zr, rb), P(zr, -rb))
+    # end view (looking from the flange side): flange OD, chamfer edge, bore
+    for r in (rF, rF - c, rb):
+        heavy.draw_circle(_p(ex, ay), r * MM)
     heavy.finish(width=0.5 * MM, color=(0, 0, 0), closePath=False)
     heavy.commit()
 
+    # ---- thin lines: centre lines, dimension / extension lines, leaders, frame, title block
     thin = page.new_shape()
-    thin.draw_line(_p(cx - 25, ay), _p(cx + 25, ay))  # centre line
+
+    def line(x0, y0, x1, y1):
+        thin.draw_line(_p(x0, y0), _p(x1, y1))
+
+    def arrow(x, y, dx, dy, size=2.0):
+        n = math.hypot(dx, dy)
+        ux, uy = dx / n, dy / n
+        bx, by = x - ux * size, y - uy * size
+        w = size * 0.3
+        thin.draw_polyline([_p(x, y), _p(bx - uy * w, by + ux * w), _p(bx + uy * w, by - ux * w), _p(x, y)])
+
+    def dim_h(x0, x1, y, y_from0, y_from1):
+        line(x0, y_from0 - 1, x0, y - 2)
+        line(x1, y_from1 - 1, x1, y - 2)
+        line(x0, y, x1, y)
+        arrow(x0, y, -1, 0)
+        arrow(x1, y, 1, 0)
+
+    def dim_v(x, y0, y1, x_from):
+        for yy in (y0, y1):
+            line(x_from + (1 if x > x_from else -1), yy, x + (2 if x > x_from else -2), yy)
+        line(x, y0, x, y1)
+        arrow(x, y0, 0, -1)
+        arrow(x, y1, 0, 1)
+
+    line(cx - 22, ay, cx + 22, ay)  # axis
+    line(ex - 30, ay, ex + 30, ay)
+    line(ex, ay - 30, ex, ay + 30)
+    dim_h(cx + zl, cx + zr, 62, ay - rF, ay - rB)  # overall length
+    dim_h(cx + zl, cx + zf, 69, ay - rF, ay - rF)  # flange thickness
+    dim_v(cx - 26, ay - rF, ay + rF, cx + zl)  # Ø50
+    dim_v(cx + 26, ay - rB, ay + rB, cx + zr)  # Ø40
+    dim_v(cx + 44, ay - rb, ay + rb, cx + zr)  # Ø20
+    line(cx + zl + 0.2, ay - rF + 0.2, cx - 33, 69.5)  # chamfer leader
+    arrow(cx + zl + 0.2, ay - rF + 0.2, 1, 1)
+    line(cx - 33, 69.5, cx - 36, 69.5)
+    line(cx + zf + 0.3, ay + rB + 0.7, cx - 12, ay + 37)  # fillet leader
+    line(cx - 12, ay + 37, cx - 16, ay + 37)
     thin.draw_rect(fitz.Rect(10 * MM, 10 * MM, 287 * MM, 200 * MM))
-    thin.finish(width=0.18 * MM, color=(0, 0, 0))
+    tb = (192.0, 168.0, 287.0, 200.0)
+    thin.draw_rect(fitz.Rect(tb[0] * MM, tb[1] * MM, tb[2] * MM, tb[3] * MM))
+    for y in (176.0, 184.0, 192.0):
+        line(tb[0], y, tb[2], y)
+    line(230.0, tb[1], 230.0, tb[3])
+    thin.finish(width=0.18 * MM, color=(0, 0, 0), closePath=False)
     thin.commit()
 
     def text(x, y, s, size=3.5):
         page.insert_text(_p(x, y), s, fontsize=size * MM, fontname="helv")
 
-    text(cx - 60, ay - 30, "Ø50±0.1")
-    text(cx + 30, ay - 25, "Ø40.1")
-    text(cx + 30, ay - 21.5, "39.9")
-    text(cx + 30, ay - 8, "Ø20±0.05")
-    text(cx - 6, ay - 40, "30.2")
-    text(cx - 6, ay - 36.5, "29.8")
-    text(cx - 30, ay - 40, "6")
-    text(cx + 25, ay + 32, "2X 0.5 X 45°")
-    text(cx - 5, ay + 40, "R1")
-    text(cx - 10, ay + 50, "SECT A-A", 5)
-    text(200, 190, "MATERIAL: ALUMINIUM 6061")
-    text(200, 195, "SCALE 1:1")
+    text(cx - 46, ay + 1.2, "Ø50±0.1")
+    text(cx + 28, ay - 1, "Ø40.1")
+    text(cx + 28, ay + 2.5, "39.9")
+    text(cx + 46, ay + 1.2, "Ø20±0.05")
+    text(cx - 4, 57, "30.2")
+    text(cx - 4, 60.5, "29.8")
+    text(cx + zl + 2, 67.5, "6")
+    text(cx - 58, 70.5, "2X 0.5 X 45°")
+    text(cx - 21, ay + 38, "R1")
+    text(cx - 12, ay + 47, "SECT A-A", 5)
+    text(ex - 10, ay + 47, "END VIEW", 5)
+    text(194, 173.5, "TITLE")
+    text(232, 173.5, "FLANGED BUSH")
+    text(194, 181.5, "DRAWING NO.")
+    text(232, 181.5, "DT3-0101")
+    text(194, 189.5, "MATERIAL")
+    text(232, 189.5, "ALUMINIUM 6061")
+    text(194, 197.5, "SCALE")
+    text(232, 197.5, "1:1   UNITS: MM   THIRD ANGLE")
     doc.save(str(path))
     doc.close()
     return Path(path)
+
+
+if __name__ == "__main__":
+    out = Path(__file__).parent / "data"
+    out.mkdir(exist_ok=True)
+    print(make_sample_pdf(out / "sample_bush.pdf"))
+    print(make_sample_dxf(out / "sample_bush.dxf"))
+    print(make_section_pdf(out / "sample_flanged_bush.pdf"))

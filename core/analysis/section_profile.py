@@ -287,6 +287,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
     reach = max(40.0, 0.075 * page.width_mm)
     dims = [d for d in dims if any(_box_gap(d.bbox, v) <= reach for v in views)]  # tables, notes, title block are far from views
     notes: list[str] = []
+    info: list[str] = []
     used: dict[int, str] = {}
 
     dia = [d for d in dims if d.parsed.kind == DimKind.DIAMETER and not d.parsed.is_reference]
@@ -303,7 +304,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         notes.append("Axis direction was ambiguous from the section extents; check the axis.")
     axis_pos = (bb[1] + bb[3]) / 2 if horiz else (bb[0] + bb[2]) / 2
     centre = (bb[0] + bb[2]) / 2 if horiz else (bb[1] + bb[3]) / 2
-    notes.append(f"Section '{lab.text.strip()}' at scale {scale:g}:1, axis {'horizontal' if horiz else 'vertical'} on the sheet.")
+    info.append(f"Section '{lab.text.strip()}' at scale {scale:g}:1, axis {'horizontal' if horiz else 'vertical'} on the sheet.")
 
     poly, others = _profile_polygon(segs, horiz, axis_pos, centre, scale)
     if others:
@@ -395,7 +396,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         notes.append("Could not estimate how accurately the view is drawn; dimensions bound with a loose tolerance.")
     else:
         tol_bind = lambda v: max(0.06, 4 * accuracy, 0.002 * v) if accuracy < 0.05 else loose(v)  # noqa: E731
-        notes.append(f"View drawn to within ~{accuracy:.3f} mm of its dimensions (median of {len(errs)}).")
+        info.append(f"View drawn to within ~{accuracy:.3f} mm of its dimensions (median of {len(errs)}).")
     eqs_z: list[tuple[dict[int, float], float, float]] = []  # (coeffs, rhs, weight)
     eqs_r: list[tuple[dict[int, float], float, float]] = []
     HARD = 1e4
@@ -626,6 +627,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         symmetric=bool(sym_pairs) and symmetric,
         source=f"section view {lab.text.strip()}",
         notes=notes,
+        info=info,
     )
     return SectionResult(part=part, dims=dims, used=used, view_bbox=bb, scale=scale)
 

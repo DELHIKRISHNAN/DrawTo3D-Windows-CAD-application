@@ -1,29 +1,101 @@
 # DrawTo3D
 
-Windows desktop app that converts 2D engineering drawings (vector PDF, DXF/DWG, later scans) into
-dimensionally correct 3D B-rep models via a reviewable **Part Recipe**.
+Windows desktop app that converts 2D engineering drawings (vector PDF, DXF) into
+dimensionally correct 3D B-rep models and exports them as **STEP** (plus STL and a JSON report).
 
-**Status: milestone M1** (skeleton, GUI shell, PDF/DXF import, drawing viewer, title-block parsing).
-Nothing is built in 3D yet.
+The drawing's **dimensions** decide the model, not the drawn lines. Stacked limit dimensions
+are built at the middle of their tolerance band, and anything the drawing does not state is
+listed for review instead of being guessed silently.
+
+**Status (v0.2.0):**
+- Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
+- Prismatic parts, scanned drawings, AI-assist and an interactive 3D viewer are still to come.
 
 ## Screenshots
 
-**Vector PDF import (light theme).** Title block parsed into the project tree; the
-CONFIDENTIAL marking is flagged in orange and logged.
+All images come from the app itself (`python -m tools.screenshots`), run on the sample
+drawing `tests/data/sample_flanged_bush.pdf`.
 
-![PDF drawing, light theme](docs/m1_pdf_light.png)
+**1. Open a drawing.** The app finds the section view and parses each dimension. Stacked
+limits such as `40.1/39.9` show up as "built at 40". Ø, R, `2X 0.5 X 45°` chamfers and
+tolerances are recognised. Low-confidence items, such as a plain integer with no tolerance,
+are shown in orange.
 
-**Zoomed into the title block.** Drawing vectors and text are rendered from the extracted
-data, so zoom stays sharp. Clicking a text span highlights it and logs its exact position.
+![Parsed dimensions of a section drawing](docs/app_dimensions_light.png)
 
-![Title block zoom with selected text](docs/m1_titleblock_zoom.png)
+**2. Convert to STEP** (File → Convert to STEP…, or Ctrl+E). The STEP and report are written.
+The **Used for** column shows which feature each dimension drove, and the part is re-measured
+from the solid it built.
 
-**DXF import (dark theme).** DIMENSION entities are listed with their stored values. The
-projection was not stated, so it stays "unknown" (orange) until the user picks it.
+![Conversion result](docs/app_convert_result.png)
 
-![DXF drawing, dark theme](docs/m1_dxf_dark.png)
+**3. The generated model.** The 3D Model tab shows the built solid as a quarter cut-away, with
+the cut faces in orange. Flange, R1 fillet, both 0.5×45° chamfers and the Ø20 bore all come
+from the dimensions.
 
-Regenerate with `.\.venv\Scripts\python -m tools.screenshots`.
+![3D model tab](docs/app_model_tab.png)
+
+![Generated STEP, quarter cut-away](docs/model_cutaway.png)
+
+**Title-block parsing.** Drawing vectors and text are drawn from the extracted data, so
+zooming stays sharp. Title, number, revision, scale, units, projection, general tolerances,
+material and mass are read from the title block. CONFIDENTIAL markings are flagged.
+
+![Title block zoom](docs/app_titleblock_zoom.png)
+
+**DXF import (dark theme).** DIMENSION entities and their stored values are listed. The
+projection is not stated in this file, so it stays "unknown" (orange) until you choose it.
+
+![DXF drawing, dark theme](docs/app_dxf_dark.png)
+
+## Accuracy
+
+**Acceptance test.** The idler pulley from the specification was converted from its real,
+dimensioned production drawing. That drawing is confidential, so it is not in this repository.
+
+| Check | Result | Target |
+|---|---|---|
+| Volume vs reference STEP | −1.6e-9 % | < 1 % |
+| Max surface deviation vs reference | 3e-10 mm | < 0.1 mm |
+| Diameters | Ø70.00, Ø66.0, Ø59.0, Ø54.97 | mid-tolerance band |
+| Fillets / chamfers | 4 × R1.5, 8 × 0.25×45° | callouts |
+| Mass (1018 steel) | 0.1931 kg vs 0.190 kg on the drawing | ±5 % |
+| Total time (import → STEP → comparison) | 27 s | < 30 s |
+
+**Automated tests.** The test suite checks the conversion against exact CadQuery solids: the
+symmetric difference must be empty. One test draws the sample 0.8 % off scale and checks that
+the dimensions still win.
+
+## How conversion works
+
+1. **Import.** Vector paths and text spans come from the PDF (PyMuPDF) or the DXF (ezdxf), in
+   sheet millimetres.
+2. **Dimensions** (`core/analysis/dim_parse.py`). The parser recognises:
+   - stacked limits, `±` and `+a/-b` tolerances, Ø / R / SR, `NX` counts
+   - chamfers `0.25 X 45°` / `C1`, threads `M8x1.25`
+   - `(ref)`, boxed basic dimensions and MIN/MAX
+   - Ø symbols drawn as vector lines rather than text
+
+   Balloons, revision and key-characteristic tables, surface-finish values and the title
+   block are skipped.
+3. **Section view to profile** (`core/analysis/section_profile.py`).
+   - Find the `SECT A-A` view and its outline (heaviest stroke).
+   - Find the axis: the section's radial extent equals the largest Ø.
+   - Polygonise one half. The material region is the one that does not touch the axis.
+   - Split the outline into main sides plus chamfers and fillets.
+4. **Bind dimensions and solve.** Each Ø is matched to a cylinder, each linear dimension to a
+   pair of planes, each R to the fillets and each chamfer callout to the chamfers.
+   - Matching uses a tolerance taken from how accurately the view is drawn.
+   - A weighted least-squares solve makes the dimensions exact. Measured geometry fills in
+     only what is undimensioned, and each such value is listed for review.
+5. **Build and check.** The CadQuery revolve is checked for B-rep validity, then exported as
+   STEP AP214 (and optionally STL).
+   - The solid is re-measured by face type, and its mass is checked against the title block.
+   - It can optionally be compared with a reference STEP, using axis alignment and two-way
+     surface deviation.
+
+Drawings without dimensions (an isometric wireframe only) can still be reconstructed by the
+wireframe path (`core/analysis/iso_wireframe.py`). That path needs a scale reference.
 
 ## Setup
 
@@ -35,11 +107,21 @@ py -3.11 -m venv .venv
 ## Run
 
 ```powershell
-.\.venv\Scripts\python -m app.main                       # empty window
-.\.venv\Scripts\python -m app.main tests\data\sample_bush.pdf
+.\.venv\Scripts\python -m app.main                                   # empty window
+.\.venv\Scripts\python -m app.main tests\data\sample_flanged_bush.pdf
 ```
 
-Regenerate the sample drawings: `.\.venv\Scripts\python -m tests.sample_drawings`
+Command-line conversion:
+
+```powershell
+.\.venv\Scripts\python -m core.pipeline drawing.pdf -o part.step --stl part.stl --compare reference.step
+```
+
+This writes `part.step`, `part.report.json` (how each dimension was used, review notes,
+re-measured values, comparison) and prints PASS/FAIL against the reference.
+
+Regenerate the sample drawings: `.\.venv\Scripts\python -m tests.sample_drawings`.
+Regenerate the screenshots: `.\.venv\Scripts\python -m tools.screenshots`.
 
 ## Test and lint
 
@@ -52,34 +134,28 @@ Regenerate the sample drawings: `.\.venv\Scripts\python -m tests.sample_drawings
 ## Architecture
 
 ```
-Import (core/importers)  ──►  DrawingDocument (sheet mm, y down)
-   pdf_vector.py  PyMuPDF paths + text spans (exact positions, rotation, size)
-   dxf.py         ezdxf entities, DIMENSION stored values, $INSUNITS → mm, DWG via ODA
-        │
-        ▼
-Analysis (core/analysis)
-   titleblock.py  title, number, revision, scale, units, projection,
-                  general tolerances, material, mass, CONFIDENTIAL detection
-   (M2: view_detect, dim_parse, dim_link, classify)
-        │
-        ▼
-PartRecipe (core/models/recipe.py, .d3d.json)  ──►  builders (M3/M5) ──► validate (M4) ──► export
+core/importers     pdf_vector.py, dxf.py        ─► DrawingDocument (sheet mm, y down)
+core/analysis      titleblock.py                   title block, units, projection, CONFIDENTIAL
+                   dim_parse.py                    dimension text → value, limits, kind, flags
+                   section_profile.py              section view → dimension-driven half profile
+                   iso_wireframe.py                isometric wireframe → profile (fallback)
+core/models        recipe.py                       PartRecipe / RevolvedPart (reviewable JSON)
+core/builders      revolved.py                     CadQuery revolve + validity checks
+core/export        step.py, preview.py             STEP AP214, STL, cut-away PNG
+core/validate      remeasure.py, compare_step.py   face measurement, mass, deviation vs reference
+core/pipeline.py                                   drawing → STEP + report (GUI and CLI)
+app/                                               PySide6 GUI, background jobs, themes
 ```
 
-GUI (`app/`): PySide6 main window, vector drawing viewer (`widgets/drawing_view.py`),
-QThread job runner with progress and cancel (`workers.py`), dark/light themes.
-Logs: `%APPDATA%\DrawTo3D\logs\drawto3d.log` (rotating).
+Logs go to `%APPDATA%\DrawTo3D\logs\drawto3d.log` (rotating). The app makes no network
+calls.
 
-Rules enforced from M1:
-- Anything not found on the drawing is a **flag** (orange in the UI), never a silent guess
-  (e.g. units default to mm *and* ask; projection stays "unknown" until the user picks it).
-- No network calls anywhere.
+## Known limitations
 
-## Known limitations (M1)
-
-- PDF circles/arcs arrive as Bézier polylines; arc recovery and segment merging are M2.
-- Projection is read from text only; the projection *symbol* is not recognised yet.
-- Title-block fields are found by label + nearest value; unusual layouts may need M2 tuning
-  against real drawings.
-- DXF text extents are estimated (DXF stores no glyph metrics).
-- Raster/scanned input, 3D, export, AI-assist, wizard mode and packaging: later milestones.
+- Only revolved parts (Family A) are supported, from a section view. Prismatic and sheet-metal
+  parts come later.
+- MIN/MAX callouts are built at the stated value and flagged for confirmation.
+- Basic dimensions to construction points (not profile corners) are cross-checks only.
+- The 3D Model tab shows a rendered picture. An interactive viewer (pyvista) comes later.
+- Scanned/raster drawings (OCR) and AI-assist are not implemented yet.
+- The packaged exe (`packaging/drawto3d.spec`) has not been rebuilt with CadQuery yet.

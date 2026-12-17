@@ -56,7 +56,8 @@ class RevolvedPart(BaseModel):
     scale: ScaleReference | None = None
     symmetric: bool = False
     source: str = ""  # e.g. "isometric wireframe"
-    notes: list[str] = Field(default_factory=list)
+    notes: list[str] = Field(default_factory=list)  # things the user must review
+    info: list[str] = Field(default_factory=list)  # how the profile was derived (no action needed)
 
 
 class PartRecipe(BaseModel):

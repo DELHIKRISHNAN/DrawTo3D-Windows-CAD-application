@@ -29,6 +29,7 @@ class ConversionResult:
     checks: dict = field(default_factory=dict)
     dimension_use: list[dict] = field(default_factory=list)
     comparison: dict | None = None
+    preview_png: Path | None = None
 
     def report(self) -> dict:
         part = self.recipe.revolved
@@ -41,6 +42,7 @@ class ConversionResult:
             "checks": self.checks,
             "dimensions": self.dimension_use,
             "notes_for_review": part.notes if part else [],
+            "derivation": part.info if part else [],
             "profile": [s.model_dump() for s in part.segments] if part else [],
             "comparison": self.comparison,
         }
@@ -181,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
             f"Compare: volume diff {c['volume_diff_pct']:.2e}%  max dev {c['max_deviation_mm']:.2e} mm  "
             f"-> {'PASS' if c['pass'] else 'FAIL'}"
         )
+    for n in res.recipe.revolved.info:
+        print(f"  info:   {n}")
     for n in res.recipe.revolved.notes:
         print(f"  review: {n}")
     print(f"Time:   {res.timings['total']:.1f} s")
