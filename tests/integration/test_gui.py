@@ -62,4 +62,19 @@ def test_convert_to_step_from_gui(qapp, tmp_path, monkeypatch):
     win.convert_file(str(pdf), str(out), blocking=True)
     assert out.exists() and out.with_suffix(".report.json").exists()
     assert shown and "Ø20, Ø40, Ø50" in shown[0]
+    # 3D Model tab: feature list + clickable values linked to the drawing dimensions
+    mv = win.model_view
+    titles = [mv.features.item(r).text() for r in range(mv.features.count())]
+    assert any(t.startswith("Cylinder Ø40.000") for t in titles)
+    assert any(t.startswith("Fillet R1.000") for t in titles)
+    row = next(r for r, t in enumerate(titles) if t.startswith("Cylinder Ø40.000"))
+    mv.features.setCurrentRow(row)
+    info = mv.current_info()
+    assert info.title == "Cylinder Ø40.000"
+    text = mv.info.toPlainText()
+    assert "Ø40.0000 mm" in text and "40.1/39.9" in text and "limits 39.9 – 40.1" in text
+    mv.cut_box.setChecked(True)  # quarter cut-away adds section faces
+    assert any(mv.features.item(r).text().startswith("Section cut face") for r in range(mv.features.count()))
+    used = [win.dim_table.item(r, 6).text() for r in range(win.dim_table.rowCount()) if win.dim_table.item(r, 6)]
+    assert any("cylinder r=20" in u for u in used)
     win.close()

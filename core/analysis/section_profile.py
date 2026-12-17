@@ -133,6 +133,19 @@ def view_boxes(page: Page) -> list[tuple[float, float, float, float]]:
     return out
 
 
+def drawing_dimensions(page: Page, exclude_boxes=None) -> list[DimCandidate]:
+    """Dimensions that belong to a view (tables, notes and the title block are far from every view)."""
+    dims = collect_dimensions(page, exclude_boxes)
+    try:
+        views = view_boxes(page)
+    except SectionError:
+        return dims
+    if not views:
+        return dims
+    reach = max(40.0, 0.075 * page.width_mm)
+    return [d for d in dims if any(_box_gap(d.bbox, v) <= reach for v in views)]
+
+
 def _box_gap(a, b) -> float:
     dx = max(b[0] - a[2], a[0] - b[2], 0.0)
     dy = max(b[1] - a[3], a[1] - b[3], 0.0)
@@ -282,10 +295,7 @@ def _orient(p0, p1, tol_deg=0.5):
 # ----------------------------------------------------------------------------- main
 def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, material: str | None = None) -> SectionResult:
     lab, segs, bb, scale = find_section_view(page, sheet_scale)
-    dims = collect_dimensions(page, exclude_boxes)
-    views = view_boxes(page)
-    reach = max(40.0, 0.075 * page.width_mm)
-    dims = [d for d in dims if any(_box_gap(d.bbox, v) <= reach for v in views)]  # tables, notes, title block are far from views
+    dims = drawing_dimensions(page, exclude_boxes)
     notes: list[str] = []
     info: list[str] = []
     used: dict[int, str] = {}

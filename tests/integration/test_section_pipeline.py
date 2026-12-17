@@ -88,3 +88,26 @@ def test_pipeline_and_cli(section_pdf, tmp_path, capsys):
     assert rep["comparison"]["pass"] is True
     assert rep["comparison"]["max_deviation_mm"] < 1e-3
     assert "PASS" in capsys.readouterr().out
+
+
+def test_face_info_links_dimensions(section_pdf, tmp_path):
+    from core.validate.face_info import describe_faces
+
+    res = convert(section_pdf)
+    infos = describe_faces(res.solid, res.dimension_use)
+    by_title = {i.title: i for i in infos}
+    assert any("Ø50±0.1" in d for d in by_title["Cylinder Ø50.000"].dims)
+    assert any("R1" in d for d in by_title["Fillet R1.000"].dims)
+    chamfers = [i for i in infos if i.kind == "cone"]
+    assert len(chamfers) == 2 and all("0.5 X 45" in i.dims[0] for i in chamfers)
+    planes = [i for i in infos if i.kind == "plane"]
+    assert any(any("30.2/29.8" in d for d in p.dims) for p in planes)
+
+
+def test_preview_png(section_pdf, tmp_path):
+    pytest.importorskip("pyvista")
+    from core.export.preview import render_png
+
+    res = convert(section_pdf)
+    out = render_png(res.solid, tmp_path / "p.png", size_px=(400, 300))
+    assert out.exists() and out.stat().st_size > 5000

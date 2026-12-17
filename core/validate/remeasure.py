@@ -67,9 +67,11 @@ def find_axis(shape: cq.Shape) -> tuple[np.ndarray, np.ndarray]:
     D *= np.sign(D @ ref)[:, None]
     d = (D * np.array(w)[:, None]).sum(axis=0)
     d /= np.linalg.norm(d)
+    if d[int(np.argmax(np.abs(d)))] < 0:
+        d = -d  # deterministic sense: the dominant component points +, so +z stays +z
     P = np.array(locs)
     p = P.mean(axis=0)
-    p = p - d * ((p - shape.Center().toTuple()) @ d)  # nearest axis point to the centre of mass
+    p = p - d * (p @ d)  # axis point nearest the model origin: z is measured from the model's own datum
     return p, d
 
 

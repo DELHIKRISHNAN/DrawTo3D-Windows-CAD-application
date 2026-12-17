@@ -7,9 +7,11 @@ The drawing's **dimensions** decide the model, not the drawn lines. Stacked limi
 are built at the middle of their tolerance band, and anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.2.0):**
+**Status (v0.3.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
-- Prismatic parts, scanned drawings, AI-assist and an interactive 3D viewer are still to come.
+- The built model opens in an interactive 3D viewer. Click any surface to see its values and
+  the drawing dimension that produced it.
+- Prismatic parts, scanned drawings and AI-assist are still to come.
 
 ## Screenshots
 
@@ -29,11 +31,20 @@ from the solid it built.
 
 ![Conversion result](docs/app_convert_result.png)
 
-**3. The generated model.** The 3D Model tab shows the built solid as a quarter cut-away, with
-the cut faces in orange. Flange, R1 fillet, both 0.5×45° chamfers and the Ø20 bore all come
-from the dimensions.
+**3. Interactive 3D model.** Rotate (drag), zoom (wheel) and pan (Shift+drag). Click a surface,
+or a row in the feature list, to highlight it (blue) and see its values: diameter, radius,
+axial position and extent, chamfer legs and angle, fillet radius, area. The panel also lists
+the drawing dimension that produced the surface and its tolerance limits. Here the Ø40
+cylinder comes from `Ø40.1/39.9`, built at the mid-band value 40.000.
 
-![3D model tab](docs/app_model_tab.png)
+![Clicking a surface shows its values](docs/app_model_pick.png)
+
+**Section cut** shows a quarter cut-away, with the cut faces in orange. Here the R1 fillet is
+selected.
+
+![Section cut with a fillet selected](docs/app_model_tab.png)
+
+The same depth-correct VTK renderer makes the cut-away picture used in reports (`--png`):
 
 ![Generated STEP, quarter cut-away](docs/model_cutaway.png)
 
@@ -114,7 +125,7 @@ py -3.11 -m venv .venv
 Command-line conversion:
 
 ```powershell
-.\.venv\Scripts\python -m core.pipeline drawing.pdf -o part.step --stl part.stl --compare reference.step
+.\.venv\Scripts\python -m core.pipeline drawing.pdf -o part.step --stl part.stl --png part.png --compare reference.step
 ```
 
 This writes `part.step`, `part.report.json` (how each dimension was used, review notes,
@@ -141,10 +152,12 @@ core/analysis      titleblock.py                   title block, units, projectio
                    iso_wireframe.py                isometric wireframe → profile (fallback)
 core/models        recipe.py                       PartRecipe / RevolvedPart (reviewable JSON)
 core/builders      revolved.py                     CadQuery revolve + validity checks
-core/export        step.py, preview.py             STEP AP214, STL, cut-away PNG
+core/export        step.py, preview.py             STEP AP214, STL, cut-away PNG (VTK)
 core/validate      remeasure.py, compare_step.py   face measurement, mass, deviation vs reference
+                   face_info.py                    per-face values linked to drawing dimensions
 core/pipeline.py                                   drawing → STEP + report (GUI and CLI)
 app/                                               PySide6 GUI, background jobs, themes
+   widgets/model_view.py                           interactive 3D view (pyvista/VTK), face picking
 ```
 
 Logs go to `%APPDATA%\DrawTo3D\logs\drawto3d.log` (rotating). The app makes no network
@@ -156,6 +169,6 @@ calls.
   parts come later.
 - MIN/MAX callouts are built at the stated value and flagged for confirmation.
 - Basic dimensions to construction points (not profile corners) are cross-checks only.
-- The 3D Model tab shows a rendered picture. An interactive viewer (pyvista) comes later.
+- General-tolerance values that are drawn as graphics rather than text are flagged, not read.
 - Scanned/raster drawings (OCR) and AI-assist are not implemented yet.
 - The packaged exe (`packaging/drawto3d.spec`) has not been rebuilt with CadQuery yet.

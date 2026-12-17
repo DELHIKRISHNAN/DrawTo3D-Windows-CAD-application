@@ -15,5 +15,7 @@ shapely>=2.0
 trimesh>=4.0
 rtree>=1.2
 scipy>=1.10
-# Added in later milestones: pyvista + pyvistaqt (3D viewer),
+pyvista>=0.44
+pyvistaqt>=0.11
+# Added in later milestones:
 # opencv-python + pytesseract (M6), anthropic (M6), pyinstaller (M7)

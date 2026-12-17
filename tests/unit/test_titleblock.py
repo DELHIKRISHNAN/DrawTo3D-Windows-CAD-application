@@ -92,3 +92,47 @@ def test_detail_view_scale_is_not_sheet_scale():
         texts=[_span("DETAIL B SCALE 2:1", 300, 270), _span("SCALE", 20, 100), _span("1:1", 40, 100)],
     )
     assert parse_title_block(page).sheet_scale == (1, 1)
+
+
+def _tspan(text, x0, y0, x1, y1, size):
+    from core.models.drawing import TextSpan
+
+    return TextSpan(text=text, bbox=(x0, y0, x1, y1), origin=(x0, y1), size=size, angle=0.0)
+
+
+def _tpage(spans):
+    from core.models.drawing import Page
+
+    return Page(index=0, width_mm=841, height_mm=594, segments=[], texts=spans)
+
+
+def test_value_in_same_cell_below_right_of_label():
+    from core.analysis.titleblock import find_field
+
+    # Layout of a real A1 sheet: big value text sits lower-right of its label, a smaller
+    # unrelated field ("1 OF 1") is straight below.
+    page = _tpage(
+        [
+            _tspan("DRAWING NUMBER:", 733.7, 549.8, 774.7, 557.5, 4.55),
+            _tspan("47281-59", 770.9, 553.5, 820.8, 571.2, 10.4),
+            _tspan("1 OF 1", 761.2, 567.8, 779.8, 574.5, 3.9),
+            _tspan("TITLE:", 688.8, 527.6, 705.1, 535.4, 4.55),
+            _tspan("IDLER PULLEY", 731.1, 534.0, 777.9, 545.0, 6.5),
+            _tspan("SCALE", 688.5, 567.3, 702.2, 575.1, 4.55),
+            _tspan("1:1", 714.5, 567.8, 721.5, 574.5, 3.9),
+            _tspan("1", 804.5, 579.7, 808.9, 592.2, 7.35),
+        ]
+    )
+    assert find_field(page, "drawing_number") == "47281-59"
+    assert find_field(page, "title") == "IDLER PULLEY"
+    assert find_field(page, "scale") == "1:1"
+
+
+def test_latest_revision_from_revision_table():
+    from core.analysis.titleblock import latest_revision
+
+    rows = ["B01", "C01", "C02", "D01", "E01", "F01", "G01"]
+    spans = [_tspan("REVISION HISTORY", 733.9, 19.9, 765.1, 25.5, 3.25), _tspan("REV", 679.1, 25.9, 684.9, 31.5, 3.25)]
+    spans += [_tspan(r, 679.1, 31.9 + 6 * k, 684.9, 37.5 + 6 * k, 3.25) for k, r in enumerate(rows)]
+    spans.append(_tspan("A", 829.9, 551.7, 834.3, 564.2, 7.35))  # zone letter far below: not part of the table
+    assert latest_revision(_tpage(spans)) == "G01"

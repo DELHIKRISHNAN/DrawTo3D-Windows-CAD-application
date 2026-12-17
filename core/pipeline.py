@@ -163,6 +163,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("-o", "--output", help="STEP file to write (default: next to the drawing)")
     ap.add_argument("--compare", help="reference STEP to compare against")
     ap.add_argument("--stl", help="also write an STL mesh")
+    ap.add_argument("--png", help="also write a cut-away picture of the model")
     ap.add_argument("--report", help="JSON report path (default: <output>.report.json)")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -172,6 +173,10 @@ def main(argv: list[str] | None = None) -> int:
         from core.export.step import export_mesh
 
         export_mesh(res.solid, a.stl)
+    if a.png:
+        from core.export.preview import render_png
+
+        render_png(res.solid, a.png, title=Path(a.drawing).stem)
     rep = Path(a.report) if a.report else out.with_suffix(".report.json")
     rep.write_text(json.dumps(res.report(), indent=2, default=str), encoding="utf-8")
     print(f"STEP:   {res.step_path}")

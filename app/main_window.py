@@ -38,7 +38,7 @@ from core.models.drawing import DrawingDocument, Projection, Units
 from core.models.recipe import PartFamily
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
 DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for"]
@@ -59,26 +59,6 @@ class _LogBridge(QObject, logging.Handler):
             self.message.emit(self.format(record), record.levelno)
         except RuntimeError:  # widget already destroyed at shutdown
             pass
-
-
-class _ImageLabel(QLabel):
-    """Shows a picture scaled to fit, keeping its aspect ratio."""
-
-    def __init__(self, text: str) -> None:
-        super().__init__(text)
-        self._pix = None
-
-    def set_image(self, pix) -> None:
-        self._pix = pix
-        self._fit()
-
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._fit()
-
-    def _fit(self) -> None:
-        if self._pix is not None and not self._pix.isNull():
-            self.setPixmap(self._pix.scaled(self.size() * 0.98, Qt.KeepAspectRatio, Qt.SmoothTransformation))
 
 
 class MainWindow(QMainWindow):
@@ -109,9 +89,9 @@ class MainWindow(QMainWindow):
         self.drawing_view = DrawingView()
         self.drawing_view.spanClicked.connect(self._on_span_clicked)
         self.tabs.addTab(self.drawing_view, "Drawing")
-        self.model_view = _ImageLabel("Convert the drawing (File → Convert to STEP…) to see the 3D model here.")
-        self.model_view.setAlignment(Qt.AlignCenter)
-        self.model_view.setMinimumSize(200, 200)
+        from app.widgets.model_view import ModelView
+
+        self.model_view = ModelView()
         self.tabs.addTab(self.model_view, "3D Model")
         self.setCentralWidget(self.tabs)
 
@@ -347,11 +327,10 @@ class MainWindow(QMainWindow):
 
     def _show_conversion(self, res) -> None:
         """Model tab, part family, dimension 'Used for' column and tree after a conversion."""
-        from PySide6.QtGui import QPixmap
-
-        png = getattr(res, "preview_png", None)
-        if png and Path(png).exists():
-            self.model_view.set_image(QPixmap(str(png)))
+        tb = res.recipe.title_block
+        title = " ".join(x for x in ((tb.drawing_number if tb else None), (tb.title if tb else None)) if x)
+        self.model_view.set_model(res.solid, res.dimension_use, title or Path(res.recipe.source_drawing).stem)
+        self.tabs.setCurrentWidget(self.model_view)
         self._set_combo(self.family_combo, res.recipe.family)
         used = {d["text"]: d["used_for"] for d in res.dimension_use}
         col = DIM_COLUMNS.index("Used for")
@@ -454,7 +433,11 @@ class MainWindow(QMainWindow):
         QTreeWidgetItem(root, ["Views", "section view found" if has_section else "no section view label found"])
         QTreeWidgetItem(root, ["Dimensions", f"{self.dim_table.rowCount()} found (see Dimensions panel)"])
         res = getattr(self, "last_conversion", None)
-        if res is not None and res.recipe.source_drawing == self.document.source_path and res.recipe.revolved:
+        if (
+            res is not None
+            and Path(res.recipe.source_drawing).resolve() == Path(self.document.source_path).resolve()
+            and res.recipe.revolved
+        ):
             faces = res.checks.get("faces", {})
             QTreeWidgetItem(root, ["Model", "revolved, " + ", ".join(f"{n} {k}" for k, n in faces.items())])
         else:
@@ -482,11 +465,11 @@ class MainWindow(QMainWindow):
                 for c, v in enumerate(vals):
                     self.dim_table.setItem(r, c, QTableWidgetItem(v))
         # Dimension text found on the sheet (stacked limits, Ø, R, chamfers, MIN/MAX, (ref), [basic]).
-        from core.analysis.dim_parse import collect_dimensions
+        from core.analysis.section_profile import drawing_dimensions
 
         for page in self.document.pages:
             try:
-                found = collect_dimensions(page)
+                found = drawing_dimensions(page)
             except Exception:  # noqa: BLE001 - the table is informative only
                 log.exception("Dimension parsing failed")
                 continue
@@ -608,14 +591,7 @@ def _esc(s: str) -> str:
 
 
 def _convert_with_preview(src, out, ref=None, progress=lambda p: None, cancelled=lambda: False):
-    """Worker-thread job: convert, then render a cut-away picture for the 3D Model tab."""
-    from core.export.preview import render_png
+    """Worker-thread job. (The 3D view is built afterwards in the GUI thread: VTK needs it.)"""
     from core.pipeline import convert
 
-    res = convert(src, out, ref, progress=progress, cancelled=cancelled)
-    try:
-        res.preview_png = render_png(res.solid, Path(out).with_suffix(".png"), size_px=(1000, 760))
-    except Exception:  # noqa: BLE001 - the picture is optional
-        log.exception("Preview render failed")
-        res.preview_png = None
-    return res
+    return convert(src, out, ref, progress=progress, cancelled=cancelled)

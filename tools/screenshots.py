@@ -80,7 +80,21 @@ def main() -> None:
     w.tabs.setCurrentIndex(1)
     app.processEvents()
     _with_dialog(app, w, *shown[-1]).save(str(out / "app_convert_result.png"))
+    # 3D Model tab: quarter cut-away, the R1 fillet clicked -> its values and source dimension
+    mv = w.model_view
+    mv.cut_box.setChecked(True)
+    app.processEvents()
+    fillet = next(fi.index for fi in mv._infos() if fi.kind == "torus")
+    mv.select_face(fillet)
+    app.processEvents()
     w.grab().save(str(out / "app_model_tab.png"))
+    cyl = next(fi.index for fi in mv._infos() if fi.title.startswith("Cylinder Ø40"))
+    mv.cut_box.setChecked(False)
+    app.processEvents()
+    cyl = next(fi.index for fi in mv._infos() if fi.title.startswith("Cylinder Ø40"))
+    mv.select_face(cyl)
+    app.processEvents()
+    w.grab().save(str(out / "app_model_pick.png"))
     solid = w.last_conversion.solid
     w.close()
 

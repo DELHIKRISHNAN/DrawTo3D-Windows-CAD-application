@@ -118,12 +118,54 @@ def _neighbour_value(page: Page, label: TextSpan) -> str | None:
         dy = s.bbox[1] - label.bbox[3]
         if abs(s.cy - label.cy) <= 0.6 * size and -0.5 <= dx <= MAX_VALUE_GAP_MM:  # right, same row
             dist = dx
+        elif (
+            s.size > 1.3 * size
+            and s.bbox[1] >= label.bbox[1] - 0.5
+            and s.bbox[1] <= label.bbox[3] + 2 * size
+            and label.bbox[0] - 1 <= s.bbox[0] <= label.bbox[2] + 12 * size
+        ):
+            # larger value text in the same cell, below and to the right of its label
+            # ("TITLE:" over "IDLER PULLEY", "DRAWING NUMBER:" over a big number)
+            dist = 1000 + max(0.0, s.bbox[1] - label.bbox[3]) + 0.02 * max(0.0, s.bbox[0] - label.bbox[2])
         elif -0.5 <= dy <= 4 * size and s.bbox[0] < label.bbox[2] + 2 * size and s.bbox[2] > label.bbox[0] - 2 * size:
-            dist = dy + 0.5  # below, overlapping horizontally
+            dist = 2000 + dy + 0.5  # below, overlapping horizontally
         else:
             continue
         if best is None or dist < best[0]:
             best = (dist, text)
+    return best[1] if best else None
+
+
+_REV_CODE = re.compile(r"^[A-Z]{1,2}\d{0,2}$")
+
+
+def latest_revision(page: Page) -> str | None:
+    """Latest entry of a revision table: the lowest code in the column under a 'REV' header."""
+    best = None
+    for h in page.texts:
+        if normalise(h.text).upper().strip(" .:") not in ("REV", "REVISION", "REV."):
+            continue
+        # a table header has at least two revision codes stacked under it
+        col = [
+            s
+            for s in page.texts
+            if s is not h
+            and s.cy > h.cy
+            and abs(s.cx - h.cx) < 2 * h.size
+            and _REV_CODE.match(normalise(s.text).strip())
+            and s.cy - h.cy < 60 * h.size
+        ]
+        if len(col) >= 2:
+            col.sort(key=lambda s: s.cy)
+            # stop at the first big vertical gap (end of the table)
+            run = [col[0]]
+            for s in col[1:]:
+                if s.cy - run[-1].cy > 3 * h.size:
+                    break
+                run.append(s)
+            cand = normalise(run[-1].text).strip()
+            if best is None or len(run) > best[0]:
+                best = (len(run), cand)
     return best[1] if best else None
 
 
@@ -222,7 +264,7 @@ def parse_title_block(page: Page) -> TitleBlock:
 
     tb.title = find_field(page, "title")
     tb.drawing_number = find_field(page, "drawing_number")
-    tb.revision = find_field(page, "revision", exclude=r"REVISIONS\b|DESCRIPTION")
+    tb.revision = latest_revision(page) or find_field(page, "revision", exclude=r"REVISIONS?\b\s+(?:HISTORY|BLOCK)|DESCRIPTION")
     tb.material = find_field(page, "material")
     tb.finish = find_field(page, "finish")
     tb.sheet_scale = parse_scale(find_field(page, "scale", exclude=r"VIEW|DETAIL|SECT"))
@@ -260,7 +302,19 @@ def parse_title_block(page: Page) -> TitleBlock:
     if not tb.drawing_number:
         tb.flags.append(Flag(level="info", field="drawing_number", message="Drawing number not found."))
     if not tb.general_tolerances.linear and tb.general_tolerances.angular_deg is None:
-        tb.flags.append(Flag(level="info", field="general_tolerances", message="No general tolerances found in the title block."))
+        if re.search(r"\b[0-3]\s*PLACES?\b|\bX\.XX?\b|TOLERANCES?\s+ON", upper := full.upper()):
+            tb.flags.append(
+                Flag(
+                    level="warning",
+                    field="general_tolerances",
+                    message="General-tolerance labels found, but their values are drawn as graphics, not text; "
+                    "read them from the sheet. (Every model dimension on a limit/± callout is unaffected.)",
+                )
+            )
+        else:
+            tb.flags.append(
+                Flag(level="info", field="general_tolerances", message="No general tolerances found in the title block.")
+            )
 
     upper = full.upper()
     tb.confidential_words = [w for w in CONFIDENTIAL_WORDS if w in upper]
