@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +27,38 @@ class PartFamily(str, Enum):
     UNKNOWN = "unknown"
 
 
+class ProfileSegment(BaseModel):
+    """One side of the closed half-profile, in mm. ``z`` = axial, ``r`` = radius."""
+
+    kind: Literal["line", "arc"]
+    start: tuple[float, float]  # (z, r)
+    end: tuple[float, float]
+    mid: tuple[float, float] | None = None  # a point on the arc (arcs only)
+    center: tuple[float, float] | None = None  # arcs only
+    radius: float | None = None  # arcs only
+    face: str = ""  # cylinder | plane | cone | torus (what the revolve produces)
+    note: str = ""
+
+
+class ScaleReference(BaseModel):
+    """How drawing units were converted to mm (a wireframe picture carries no dimensions)."""
+
+    kind: Literal["max_diameter", "overall_length", "drawing_scale"]
+    value_mm: float
+    drawing_units_per_mm: float
+    user_confirmed: bool = False
+
+
+class RevolvedPart(BaseModel):
+    """Family A: profile revolved 360° about the Z axis."""
+
+    segments: list[ProfileSegment]
+    scale: ScaleReference | None = None
+    symmetric: bool = False
+    source: str = ""  # e.g. "isometric wireframe"
+    notes: list[str] = Field(default_factory=list)
+
+
 class PartRecipe(BaseModel):
     schema_version: int = RECIPE_SCHEMA_VERSION
     family: PartFamily = PartFamily.UNKNOWN
@@ -33,7 +66,9 @@ class PartRecipe(BaseModel):
     title_block: TitleBlock | None = None
     views: list[View] = Field(default_factory=list)
     dimensions: list[Dimension] = Field(default_factory=list)
-    body: dict = Field(default_factory=dict)  # family-specific, typed in M3/M5
+    revolved: RevolvedPart | None = None
+    material: str | None = None
+    body: dict = Field(default_factory=dict)  # other families, typed in M5
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(self.model_dump_json(indent=2), encoding="utf-8")

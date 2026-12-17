@@ -42,3 +42,24 @@ def test_main_window_dxf_dimension_table(qapp, sample_dxf):
     win.open_file(str(sample_dxf), blocking=True)
     assert win.dim_table.rowCount() == 2
     win.close()
+
+
+def test_convert_to_step_from_gui(qapp, tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from app.main_window import MainWindow
+    from tests.sample_drawings import make_section_pdf
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: shown.append(a[2]))
+    pdf = make_section_pdf(tmp_path / "bush.pdf")
+    win = MainWindow()
+    win.open_file(str(pdf), blocking=True)
+    assert win.act_convert.isEnabled()
+    texts = [win.dim_table.item(r, 0).text() for r in range(win.dim_table.rowCount())]
+    assert "Ø40.1/39.9" in texts and "2X 0.5 X 45°" in texts
+    out = tmp_path / "bush.step"
+    win.convert_file(str(pdf), str(out), blocking=True)
+    assert out.exists() and out.with_suffix(".report.json").exists()
+    assert shown and "Ø20, Ø40, Ø50" in shown[0]
+    win.close()

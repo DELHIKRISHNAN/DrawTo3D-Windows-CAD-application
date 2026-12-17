@@ -1,0 +1,363 @@
+"""Dimension text parsing (spec 3.1 / 3.2) and collection of dimensions from a page.
+
+``parse_dim_text`` understands one dimension or callout string:
+    Ø25 / DIA 25 / R1.5 / SR4 / 4X R1.5 MIN / 8X 0.25 X 45° MAX / C1 / 1 X 45°
+    25±0.1 / 25 +0.1/-0 / 25 +0.1 -0.05 / (10.5) / [30.48] basic / M8x1.25 / 4.0 MIN
+    THRU, TYP, EQ SP, PCD / BC, MIN / MAX limits
+``collect_dimensions`` finds dimension text on a page: combines stacked limit pairs,
+joins split spans ("(" "10.5" ")"), and skips balloons, border zone marks, tables,
+notes and the title block.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+from core.models.dimension import DimKind
+from core.models.drawing import Page, TextSpan
+
+NUM = r"(\d+(?:\.\d*)?|\.\d+)"
+
+
+def normalise(text: str) -> str:
+    t = re.sub(r"[\x00-\x08]", "", text).upper().strip()  # symbol-font shift codes
+    t = t.replace("⌀", "Ø").replace("ø", "Ø").replace("Φ", "Ø").replace("φ", "Ø")
+    t = re.sub(r"(?<=\d)\s*\$", "°", t)  # some CAD fonts encode ° as $
+    t = re.sub(r"(?<=\d)\s*DEG\b", "°", t)
+    t = t.replace("+/-", "±").replace("+-", "±").replace("−", "-")
+    t = re.sub(r"\bDIA\.?\s*", "Ø", t)
+    t = re.sub(r"\s+", " ", t)
+    return t
+
+
+@dataclass
+class ParsedDim:
+    kind: DimKind
+    value: float | None = None
+    upper: float | None = None  # absolute limits
+    lower: float | None = None
+    multiplier: int = 1
+    is_reference: bool = False
+    is_basic: bool = False
+    limit_kind: str | None = None  # MIN | MAX
+    angle_deg: float | None = None  # chamfer angle
+    thread: str | None = None
+    flags: list[str] = field(default_factory=list)
+    words: str = ""  # remaining text (e.g. "THICKNESS")
+
+    @property
+    def tol_text(self) -> str:
+        if self.upper is not None and self.lower is not None:
+            return f"{self.lower:g} – {self.upper:g}"
+        return ""
+
+
+class NotADimension(ValueError):
+    pass
+
+
+_RE = re.compile(
+    rf"""^
+    (?:(?P<mult>\d+)X\s+)?                          # 4X  ("1 X 45°" is a chamfer, not 1×)
+    (?P<ref>\()?\s*
+    (?P<prefix>Ø|SR|R|M|C)?\s*                      # symbol
+    (?P<val>{NUM})
+    (?:\s*X\s*(?P<pitch_or_second>{NUM})\s*(?P<deg2>°)?)?   # 0.25 X 45° | M8X1.25
+    \s*(?P<deg>°)?
+    \s*(?:
+        ±\s*(?P<pm>{NUM})
+      | \+\s*(?P<plus>{NUM})\s*/?\s*-\s*(?P<minus>{NUM})
+      | -\s*(?P<minus_only>{NUM})\s*/?\s*\+\s*(?P<plus2>{NUM})
+    )?
+    \s*(?P<ref_close>\))?
+    (?:\s+(?P<rest>.*))?$""",
+    re.X,
+)
+
+_SUFFIX_WORDS = {"MIN", "MAX", "TYP", "TYP.", "REF", "THRU", "EQ", "SP", "PCD", "BC", "B.C.", "BASIC", "PLACES"}
+
+
+def parse_dim_text(text: str) -> ParsedDim:
+    """Parse one dimension string. Raises NotADimension for anything else."""
+    t = normalise(text)
+    boxed = t.startswith("[") and t.endswith("]")
+    if boxed:
+        t = t[1:-1].strip()
+    m = _RE.match(t)
+    if not m:
+        raise NotADimension(text)
+    if re.match(r"0\d", m.group("val")):
+        raise NotADimension(text)  # "C02", "07" are revision / zone marks, not values
+    rest = (m.group("rest") or "").strip()
+    words = rest.split()
+    if any(not (w in _SUFFIX_WORDS or re.fullmatch(r"[A-Z]+", w)) for w in words):
+        raise NotADimension(text)
+    if words and not any(w in _SUFFIX_WORDS for w in words) and len(words) > 3:
+        raise NotADimension(text)
+
+    val = float(m.group("val"))
+    prefix = m.group("prefix")
+    second = m.group("pitch_or_second")
+    pd = ParsedDim(kind=DimKind.LINEAR, value=val)
+    pd.multiplier = int(m.group("mult")) if m.group("mult") else 1
+    pd.is_reference = bool(m.group("ref")) and bool(m.group("ref_close"))
+    if bool(m.group("ref")) != bool(m.group("ref_close")):
+        raise NotADimension(text)
+    pd.is_basic = boxed or "BASIC" in words
+
+    if prefix == "Ø":
+        pd.kind = DimKind.DIAMETER
+    elif prefix == "R":
+        pd.kind = DimKind.RADIUS
+    elif prefix == "SR":
+        pd.kind = DimKind.SPHERICAL_RADIUS
+    elif prefix == "M":
+        pd.kind = DimKind.THREAD
+        pd.thread = f"M{val:g}" + (f"x{float(second):g}" if second else "")
+        pd.flags.append("Thread modelled as a plain hole at the nominal diameter; thread kept as metadata.")
+    elif prefix == "C":
+        pd.kind = DimKind.CHAMFER
+        pd.angle_deg = 45.0
+    if second is not None and prefix != "M":
+        if m.group("deg2"):  # 0.25 X 45°
+            pd.kind = DimKind.CHAMFER
+            pd.angle_deg = float(second)
+        else:
+            raise NotADimension(text)  # "2 X 3" style is not a single dimension
+    if m.group("deg") and pd.kind == DimKind.LINEAR:
+        pd.kind = DimKind.ANGLE
+
+    if m.group("pm"):
+        tol = float(m.group("pm"))
+        pd.upper, pd.lower = val + tol, val - tol
+    elif m.group("plus"):
+        pd.upper, pd.lower = val + float(m.group("plus")), val - float(m.group("minus"))
+    elif m.group("minus_only"):
+        pd.upper, pd.lower = val + float(m.group("plus2")), val - float(m.group("minus_only"))
+
+    if "MIN" in words:
+        pd.limit_kind = "MIN"
+        pd.flags.append("MIN limit: built at the stated value. Please confirm.")
+    if "MAX" in words:
+        pd.limit_kind = "MAX"
+        pd.flags.append("MAX limit: built at the stated value. Please confirm.")
+    if pd.is_reference:
+        pd.flags.append("Reference dimension: used for cross-checking only.")
+    pd.words = " ".join(w for w in words if w not in ("MIN", "MAX"))
+    return pd
+
+
+def parse_limit_pair(upper_text: str, lower_text: str) -> ParsedDim:
+    """Stacked limit dimension (e.g. 70.25 over 69.75). Nominal = middle of the band."""
+    a = parse_dim_text(upper_text)
+    b = parse_dim_text(lower_text)
+    if a.value is None or b.value is None or a.upper is not None or b.upper is not None:
+        raise NotADimension(f"{upper_text}/{lower_text}")
+    hi, lo = max(a.value, b.value), min(a.value, b.value)
+    kind = a.kind if a.kind != DimKind.LINEAR else b.kind
+    pd = ParsedDim(kind=kind, value=(hi + lo) / 2, upper=hi, lower=lo, multiplier=a.multiplier)
+    return pd
+
+
+# ----------------------------------------------------------------------------- page
+@dataclass
+class DimCandidate:
+    parsed: ParsedDim
+    raw: str
+    bbox: tuple[float, float, float, float]
+    spans: list[TextSpan]
+    confidence: float
+
+
+def _is_numeric_dim_like(text: str) -> bool:
+    return bool(re.search(r"\d", text))
+
+
+def _row_merge(spans: list[TextSpan]) -> list[list[TextSpan]]:
+    """Join spans on the same baseline that nearly touch ("(" "10.5" ")")."""
+    spans = sorted(spans, key=lambda s: (round(s.cy, 1), s.bbox[0]))
+    rows: list[list[TextSpan]] = []
+    for s in sorted(spans, key=lambda s: s.bbox[0]):
+        for row in rows:
+            last = row[-1]
+            if (
+                abs(last.cy - s.cy) <= 0.3 * max(s.size, 1)
+                and abs(last.angle - s.angle) < 1
+                and -0.5 <= s.bbox[0] - last.bbox[2] <= 0.8 * max(s.size, 1)
+            ):
+                row.append(s)
+                break
+        else:
+            rows.append([s])
+    return rows
+
+
+def _bbox(spans: list[TextSpan]) -> tuple[float, float, float, float]:
+    return (
+        min(s.bbox[0] for s in spans),
+        min(s.bbox[1] for s in spans),
+        max(s.bbox[2] for s in spans),
+        max(s.bbox[3] for s in spans),
+    )
+
+
+def _is_balloon(page: Page, bb: tuple[float, float, float, float], size: float) -> bool:
+    """Callout balloons: curved (rounded) outline on both sides of the number."""
+    cy = (bb[1] + bb[3]) / 2
+    left = right = False
+    for s in page.segments:
+        if s.kind.value not in ("bezier", "arc", "circle"):
+            continue
+        xs = [p[0] for p in s.points]
+        ys = [p[1] for p in s.points]
+        if not (min(ys) - 1 <= cy <= max(ys) + 1) or max(ys) - min(ys) > 4 * size:
+            continue
+        if bb[0] - 3.5 * size <= max(xs) <= bb[0] + 0.5:
+            left = True
+        if bb[2] - 0.5 <= min(xs) <= bb[2] + 3.5 * size:
+            right = True
+        if left and right:
+            return True
+    return False
+
+
+def _segs_in(page: Page, x0: float, y0: float, x1: float, y1: float):
+    for s in page.segments:
+        xs = [p[0] for p in s.points]
+        ys = [p[1] for p in s.points]
+        if min(xs) >= x0 and max(xs) <= x1 and min(ys) >= y0 and max(ys) <= y1:
+            yield s, xs, ys
+
+
+def _has_vector_diameter(page: Page, bb, size: float) -> bool:
+    """Ø drawn as geometry (closed loop + diagonal stroke) just left of the text."""
+    loop = slash = False
+    for s, xs, ys in _segs_in(page, bb[0] - 1.6 * size, bb[1] - 0.3 * size, bb[0] + 0.3, bb[3] + 0.3 * size):
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        closed = (
+            len(s.points) > 4 and abs(s.points[0][0] - s.points[-1][0]) < 0.05 and abs(s.points[0][1] - s.points[-1][1]) < 0.05
+        )
+        if (closed or s.kind.value in ("circle", "bezier")) and 0.4 * size < w < 1.2 * size and 0.4 * size < h < 1.2 * size:
+            loop = True
+        if len(s.points) == 2 and w > 0.3 * size and h > 0.6 * size:
+            slash = True
+    return loop and slash
+
+
+def _has_box(page: Page, bb, size: float) -> bool:
+    """Basic dimension: a rectangle tightly framing the text."""
+    pad = 0.8 * size
+    hs = vs = 0
+    for s, xs, ys in _segs_in(page, bb[0] - pad, bb[1] - pad, bb[2] + pad, bb[3] + pad):
+        if len(s.points) != 2:
+            continue
+        if max(ys) - min(ys) < 0.05 and max(xs) - min(xs) > 0.9 * (bb[2] - bb[0]):
+            hs += 1
+        if max(xs) - min(xs) < 0.05 and max(ys) - min(ys) > 0.9 * (bb[3] - bb[1]):
+            vs += 1
+    return hs >= 2 and vs >= 2
+
+
+def _is_surface_finish(page: Page, bb, size: float) -> bool:
+    """Roughness value sitting on a check-mark (two strokes meeting at a point below the text)."""
+    ends = []
+    for s, xs, ys in _segs_in(page, bb[0] - size, bb[1], bb[2] + 2 * size, bb[3] + 2 * size):
+        if len(s.points) == 2 and max(ys) - min(ys) > 0.5 * size and max(xs) - min(xs) > 0.3 * size:
+            ends.append(max(s.points, key=lambda p: p[1]))
+    return any(abs(a[0] - b[0]) < 0.05 and abs(a[1] - b[1]) < 0.05 for i, a in enumerate(ends) for b in ends[i + 1 :])
+
+
+def _finish(page: Page, pd: ParsedDim, bb, size: float) -> ParsedDim | None:
+    if pd.kind == DimKind.LINEAR and _has_vector_diameter(page, bb, size):
+        pd.kind = DimKind.DIAMETER
+    if _has_box(page, bb, size):
+        pd.is_basic = True
+    return pd
+
+
+def collect_dimensions(
+    page: Page, exclude_boxes: list[tuple[float, float, float, float]] | None = None, margin: float = 15.0
+) -> list[DimCandidate]:
+    exclude_boxes = exclude_boxes or []
+
+    def excluded(bb) -> bool:
+        if bb[0] < margin or bb[1] < margin or bb[2] > page.width_mm - margin or bb[3] > page.height_mm - margin:
+            return True
+        cx, cy = (bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2
+        return any(x0 <= cx <= x1 and y0 <= cy <= y1 for x0, y0, x1, y1 in exclude_boxes)
+
+    rows = _row_merge([s for s in page.texts if s.text.strip()])
+    items = []
+    for row in rows:
+        text = "".join(
+            (
+                " "
+                if k
+                and (
+                    row[k].bbox[0] - row[k - 1].bbox[2] > 0.1 * row[k].size
+                    or s.text[:1].isspace()
+                    or row[k - 1].text[-1:].isspace()
+                )
+                else ""
+            )
+            + s.text.strip()
+            for k, s in enumerate(row)
+        )
+        items.append((re.sub(r"(?<=\d)\$", "°", re.sub(r"[\x00-\x08]", "", text)).strip(), row))
+    used: set[int] = set()
+    out: list[DimCandidate] = []
+
+    # stacked limit pairs: same left edge (or same right edge), same size, one line apart
+    for i, (ti, ri) in enumerate(items):
+        if i in used or not _is_numeric_dim_like(ti):
+            continue
+        bi = _bbox(ri)
+        for j, (tj, rj) in enumerate(items):
+            if j == i or j in used:
+                continue
+            bj = _bbox(rj)
+            size = ri[0].size
+            if abs(rj[0].size - size) > 0.05 * size or not (0.5 * size < bj[1] - bi[1] < 1.8 * size):
+                continue
+            if abs(bj[0] - bi[0]) > 0.4 * size and abs(bj[2] - bi[2]) > 0.4 * size:
+                continue
+            try:
+                pd = parse_limit_pair(ti, tj)
+            except NotADimension:
+                continue
+            bb = (min(bi[0], bj[0]), bi[1], max(bi[2], bj[2]), bj[3])
+            if excluded(bb) or (pd.upper.is_integer() and pd.lower.is_integer() and "." not in ti + tj):
+                continue  # integer pairs are balloon / item numbers, not limit dimensions
+            _finish(page, pd, bb, size)
+            out.append(DimCandidate(pd, f"{ti}/{tj}", bb, ri + rj, 0.95))
+            used.update((i, j))
+            break
+
+    for i, (t, row) in enumerate(items):
+        if i in used or not _is_numeric_dim_like(t):
+            continue
+        bb = _bbox(row)
+        if excluded(bb):
+            continue
+        # A dimension string is short; let the next row add words ("4.0 MIN THICKNESS").
+        try:
+            pd = parse_dim_text(t)
+        except NotADimension:
+            continue
+        size = row[0].size
+        if (
+            pd.kind == DimKind.LINEAR
+            and pd.upper is None
+            and not pd.is_reference
+            and float(pd.value).is_integer()
+            and "." not in t
+        ):
+            if _is_balloon(page, bb, size):
+                continue
+        if pd.kind == DimKind.LINEAR and pd.upper is None and _is_surface_finish(page, bb, size):
+            continue
+        _finish(page, pd, bb, size)
+        conf = 0.85 if pd.upper is not None or pd.kind != DimKind.LINEAR or pd.multiplier > 1 else 0.7
+        out.append(DimCandidate(pd, t, bb, row, conf))
+    return out

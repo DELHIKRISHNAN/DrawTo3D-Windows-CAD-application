@@ -106,3 +106,78 @@ if __name__ == "__main__":
     out.mkdir(exist_ok=True)
     print(make_sample_pdf(out / "sample_bush.pdf"))
     print(make_sample_dxf(out / "sample_bush.dxf"))
+
+
+# --------------------------------------------------------------------------- section drawing
+# Flanged bush, drawn as a full section at 1:1 (axis horizontal), with stacked limits,
+# a Ø±tolerance, a chamfer callout and a radius callout. Ground truth half profile (z, r):
+SECTION_TRUTH = {
+    "od_flange": 50.0,  # Ø50 ±0.1  -> r 25
+    "od_body": 40.0,  # 40.1 / 39.9 -> r 20
+    "bore": 20.0,  # Ø20 ±0.05 -> r 10
+    "length": 30.0,  # 30.2 / 29.8
+    "flange": 6.0,  # 6
+    "chamfer": 0.5,  # 2X 0.5 X 45°  (flange OD corner, body end corner)
+    "fillet": 1.0,  # R1 at the flange / body inner corner
+}
+
+
+def make_section_pdf(path: str | Path, distort: float = 1.0) -> Path:
+    """Synthetic dimensioned section drawing (A4 landscape, 1:1, third angle).
+
+    ``distort`` draws the geometry slightly off scale (as real drawings sometimes are):
+    the dimensions, not the drawn lines, must then decide the model.
+    """
+    import math
+
+    doc = fitz.open()
+    page = doc.new_page(width=297 * MM, height=210 * MM)
+    cx, ay = 150.0, 105.0  # z = 0 at x = cx, axis at y = ay
+    T = SECTION_TRUTH
+    zl, zr = -T["length"] / 2, T["length"] / 2
+    zf = zl + T["flange"]
+    rF, rB, rb, c, f = T["od_flange"] / 2, T["od_body"] / 2, T["bore"] / 2, T["chamfer"], T["fillet"]
+
+    def P(z, r, sign=1):
+        return _p(cx + z * distort, ay - sign * r * distort)
+
+    heavy = page.new_shape()
+    for sg in (1, -1):
+        # material loop of this half: flange OD with chamfer at z=zl, body OD, chamfer at zr
+        pts = [(zl, rb), (zl, rF - c), (zl + c, rF), (zf, rF), (zf, rB + f)]
+        heavy.draw_polyline([P(z, r, sg) for z, r in pts])
+        # fillet arc (zf, rB+f) -> (zf+f, rB), centre (zf+f, rB+f)
+        arc = [(zf + f - f * math.cos(t), rB + f - f * math.sin(t)) for t in [k * (math.pi / 2) / 16 for k in range(17)]]
+        heavy.draw_polyline([P(z, r, sg) for z, r in arc])
+        heavy.draw_polyline([P(z, r, sg) for z, r in [(zf + f, rB), (zr - c, rB), (zr, rB - c), (zr, rb)]])
+        heavy.draw_line(P(zl, rb, sg), P(zr, rb, sg))
+    # bore seen through the section: end-face edges run across the axis
+    heavy.draw_line(P(zl, rb), P(zl, -rb))
+    heavy.draw_line(P(zr, rb), P(zr, -rb))
+    heavy.finish(width=0.5 * MM, color=(0, 0, 0), closePath=False)
+    heavy.commit()
+
+    thin = page.new_shape()
+    thin.draw_line(_p(cx - 25, ay), _p(cx + 25, ay))  # centre line
+    thin.draw_rect(fitz.Rect(10 * MM, 10 * MM, 287 * MM, 200 * MM))
+    thin.finish(width=0.18 * MM, color=(0, 0, 0))
+    thin.commit()
+
+    def text(x, y, s, size=3.5):
+        page.insert_text(_p(x, y), s, fontsize=size * MM, fontname="helv")
+
+    text(cx - 60, ay - 30, "Ø50±0.1")
+    text(cx + 30, ay - 25, "Ø40.1")
+    text(cx + 30, ay - 21.5, "39.9")
+    text(cx + 30, ay - 8, "Ø20±0.05")
+    text(cx - 6, ay - 40, "30.2")
+    text(cx - 6, ay - 36.5, "29.8")
+    text(cx - 30, ay - 40, "6")
+    text(cx + 25, ay + 32, "2X 0.5 X 45°")
+    text(cx - 5, ay + 40, "R1")
+    text(cx - 10, ay + 50, "SECT A-A", 5)
+    text(200, 190, "MATERIAL: ALUMINIUM 6061")
+    text(200, 195, "SCALE 1:1")
+    doc.save(str(path))
+    doc.close()
+    return Path(path)

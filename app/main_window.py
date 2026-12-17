@@ -164,17 +164,19 @@ class MainWindow(QMainWindow):
             return a
 
         self.act_open = act("Open", self.open_dialog, QKeySequence.Open)
-        act("Extract", later="M2")
-        act("Build", later="M3")
-        act("Validate", later="M4")
-        act("Compare with STEP", later="M4")
-        act("Export", later="M3")
+        self.act_convert = act("Convert to STEP…", self.convert_dialog, "Ctrl+E")
+        self.act_convert.setToolTip("Build the 3D model from the drawing's dimensions and export STEP + report")
+        self.act_convert.setEnabled(False)
+        self.act_compare = act("Convert + compare with STEP…", lambda: self.convert_dialog(compare=True))
+        self.act_compare.setEnabled(False)
         tb.addSeparator()
         act("Fit", self.drawing_view.fit, "F")
         self.act_settings = act("Settings", self._settings_dialog)
 
         m_file = self.menuBar().addMenu("&File")
         m_file.addAction(self.act_open)
+        m_file.addAction(self.act_convert)
+        m_file.addAction(self.act_compare)
         self.recent_menu = m_file.addMenu("Open recent")
         self._refresh_recent()
         m_file.addSeparator()
@@ -243,6 +245,83 @@ class MainWindow(QMainWindow):
         self.act_open.setEnabled(False)
         self._job.start()
 
+    # ------------------------------------------------------------- convert
+    def convert_dialog(self, compare: bool = False) -> None:
+        if not getattr(self, "document", None) or self._job is not None:
+            return
+        src = Path(self.document.source_path)
+        start = str(Path(self.settings.value("last_export_dir", str(src.parent))) / (src.stem + ".step"))
+        out, _ = QFileDialog.getSaveFileName(self, "Export STEP", start, "STEP files (*.step *.stp)")
+        if not out:
+            return
+        ref = None
+        if compare:
+            ref, _ = QFileDialog.getOpenFileName(
+                self, "Reference STEP to compare with", str(src.parent), "STEP files (*.step *.stp)"
+            )
+            if not ref:
+                return
+        self.settings.setValue("last_export_dir", str(Path(out).parent))
+        self.convert_file(str(src), out, ref)
+
+    def convert_file(self, src: str, out: str, ref: str | None = None, blocking: bool = False) -> None:
+        from core.pipeline import convert
+
+        log.info("Converting %s → %s ...", Path(src).name, Path(out).name)
+        if blocking:
+            self._on_converted(convert(src, out, ref))
+            return
+        self._job = Job(convert, src, out, ref)
+        self._job.worker.progress.connect(self.progress.setValue)
+        self._job.worker.finished.connect(self._on_converted)
+        self._job.worker.failed.connect(
+            lambda m: (log.error("Conversion failed: %s", m), QMessageBox.critical(self, "Conversion failed", m))
+        )
+        self._job.worker.cancelled.connect(lambda: log.info("Conversion cancelled."))
+        self._job.thread.finished.connect(self._job_done)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.cancel_btn.setVisible(True)
+        self.act_open.setEnabled(False)
+        self.act_convert.setEnabled(False)
+        self.act_compare.setEnabled(False)
+        self._job.start()
+
+    def _on_converted(self, res) -> None:
+        import json
+
+        self.last_conversion = res
+        rep = Path(res.step_path).with_suffix(".report.json")
+        rep.write_text(json.dumps(res.report(), indent=2, default=str), encoding="utf-8")
+        c = res.checks
+        lines = [
+            f"STEP written: {res.step_path}",
+            f"Report: {rep}",
+            f"Valid solid: {c.get('valid')}   Volume: {c.get('volume_mm3'):.3f} mm³",
+            f"Diameters: {', '.join(f'Ø{d:g}' for d in c.get('diameters', []))}   "
+            f"Fillets: {', '.join(f'R{r:g}' for r in c.get('fillet_radii', []))}",
+        ]
+        if "mass_kg" in c:
+            lines.append(
+                f"Mass: {c['mass_kg']:.4f} kg "
+                f"(title block {c.get('title_block_mass_kg', '–')} kg, {c.get('mass_diff_pct', 0):+.2f}%)"
+            )
+        if res.comparison:
+            cm = res.comparison
+            lines.append(
+                f"Compared with {Path(cm['reference']).name}: volume diff {cm['volume_diff_pct']:.2e}%, "
+                f"max deviation {cm['max_deviation_mm']:.2e} mm → {'PASS' if cm['pass'] else 'FAIL'}"
+            )
+        lines.append(f"Time: {res.timings.get('total', 0):.1f} s")
+        notes = res.recipe.revolved.notes if res.recipe.revolved else []
+        for line in lines:
+            log.info(line)
+        for n in notes:
+            log.warning("Review: %s", n)
+        QMessageBox.information(
+            self, "Conversion complete", "\n".join(lines) + ("\n\nPlease review:\n• " + "\n• ".join(notes) if notes else "")
+        )
+
     def _cancel_job(self) -> None:
         if self._job:
             self._job.cancel()
@@ -252,6 +331,9 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.cancel_btn.setVisible(False)
         self.act_open.setEnabled(True)
+        has_doc = getattr(self, "document", None) is not None
+        self.act_convert.setEnabled(has_doc)
+        self.act_compare.setEnabled(has_doc)
 
     def _on_failed(self, message: str) -> None:
         log.error("Import failed: %s", message)
@@ -259,6 +341,8 @@ class MainWindow(QMainWindow):
 
     def _on_loaded(self, doc: DrawingDocument) -> None:
         self.document = doc
+        self.act_convert.setEnabled(True)
+        self.act_compare.setEnabled(True)
         page = doc.pages[0] if doc.pages else None
         self.drawing_view.set_page(page)
         self._add_recent(doc.source_path)
@@ -271,8 +355,8 @@ class MainWindow(QMainWindow):
             )
         for w in doc.import_warnings:
             log.warning(w)
-        self._populate_tree()
         self._populate_dims()
+        self._populate_tree()
         tb = doc.title_block
         if tb:
             self._set_combo(self.projection_combo, tb.projection)
@@ -324,7 +408,7 @@ class MainWindow(QMainWindow):
                     it.setToolTip(1, "; ".join(f.message for f in tb.flags if f.field == key) or "Check this value")
             tbi.setExpanded(True)
         QTreeWidgetItem(root, ["Views", "detected in M2"])
-        QTreeWidgetItem(root, ["Dimensions", "extracted in M2"])
+        QTreeWidgetItem(root, ["Dimensions", f"{self.dim_table.rowCount()} found (see Dimensions panel)"])
         QTreeWidgetItem(root, ["Features", "built in M3"])
         root.setExpanded(True)
 
@@ -348,6 +432,39 @@ class MainWindow(QMainWindow):
                 ]
                 for c, v in enumerate(vals):
                     self.dim_table.setItem(r, c, QTableWidgetItem(v))
+        # Dimension text found on the sheet (stacked limits, Ø, R, chamfers, MIN/MAX, (ref), [basic]).
+        from core.analysis.dim_parse import collect_dimensions
+
+        for page in self.document.pages:
+            try:
+                found = collect_dimensions(page)
+            except Exception:  # noqa: BLE001 - the table is informative only
+                log.exception("Dimension parsing failed")
+                continue
+            for d in found:
+                pd = d.parsed
+                r = self.dim_table.rowCount()
+                self.dim_table.insertRow(r)
+                tags = [
+                    t
+                    for t, on in (("ref", pd.is_reference), ("basic", pd.is_basic), (pd.limit_kind or "", bool(pd.limit_kind)))
+                    if on
+                ]
+                vals = [
+                    d.raw,
+                    pd.kind.value + (f" ×{pd.multiplier}" if pd.multiplier > 1 else ""),
+                    pd.tol_text,
+                    f"{pd.value:g}",
+                    f"page {page.index + 1}",
+                    f"{d.confidence:.2f}",
+                    ", ".join(tags),
+                ]
+                for c, v in enumerate(vals):
+                    it = QTableWidgetItem(v)
+                    if pd.flags or d.confidence < 0.8:
+                        it.setForeground(LOW_CONFIDENCE)
+                        it.setToolTip(" ".join(pd.flags) or "Low confidence: please check")
+                    self.dim_table.setItem(r, c, it)
 
     def _on_span_clicked(self, index: int) -> None:
         if not self.document:

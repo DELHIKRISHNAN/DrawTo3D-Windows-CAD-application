@@ -8,5 +8,12 @@ keyring>=25
 pytest>=8
 ruff>=0.5
 black>=24
-# Added in later milestones: cadquery (M3), pyvista + pyvistaqt (M3), trimesh (M3/M4),
+# M2-M4: dimensions, revolved builder, STEP export, validation
+cadquery>=2.4
+numpy>=1.24
+shapely>=2.0
+trimesh>=4.0
+rtree>=1.2
+scipy>=1.10
+# Added in later milestones: pyvista + pyvistaqt (3D viewer),
 # opencv-python + pytesseract (M6), anthropic (M6), pyinstaller (M7)

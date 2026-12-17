@@ -40,9 +40,11 @@ def _bezier(p0, p1, p2, p3, n: int = BEZIER_SAMPLES) -> list[tuple[float, float]
 
 
 def _segments_from_path(path: dict, mat: fitz.Matrix) -> list[Segment]:
-    def tp(p) -> tuple[float, float]:
-        q = fitz.Point(p) * mat
-        return (q.x * PT_TO_MM, q.y * PT_TO_MM)
+    a, b, c, d, e, f = mat.a, mat.b, mat.c, mat.d, mat.e, mat.f
+
+    def tp(p) -> tuple[float, float]:  # plain arithmetic: ~10x faster than Point * Matrix
+        x, y = p[0], p[1]
+        return ((x * a + y * c + e) * PT_TO_MM, (x * b + y * d + f) * PT_TO_MM)
 
     width = (path.get("width") or 0.0) * PT_TO_MM
     dashes = path.get("dashes") or ""
@@ -51,10 +53,26 @@ def _segments_from_path(path: dict, mat: fitz.Matrix) -> list[Segment]:
     common = {"width": width, "dashed": dashed, "color": tuple(color) if color else None}
 
     out: list[Segment] = []
+    run: list[tuple[float, float]] = []  # connected straight pieces of this path
+
+    def flush() -> None:
+        if len(run) == 2:
+            out.append(Segment(kind=SegmentKind.LINE, points=list(run), **common))
+        elif len(run) > 2:
+            out.append(Segment(kind=SegmentKind.POLYLINE, points=list(run), **common))
+        run.clear()
+
     for item in path.get("items", []):
         op = item[0]
+        if op != "l":
+            flush()
         if op == "l":
-            out.append(Segment(kind=SegmentKind.LINE, points=[tp(item[1]), tp(item[2])], **common))
+            p1, p2 = tp(item[1]), tp(item[2])
+            if run and math.dist(run[-1], p1) > 1e-9:
+                flush()
+            if not run:
+                run.append(p1)
+            run.append(p2)
         elif op == "c":
             pts = _bezier(tp(item[1]), tp(item[2]), tp(item[3]), tp(item[4]))
             out.append(Segment(kind=SegmentKind.BEZIER, points=pts, **common))
@@ -66,6 +84,7 @@ def _segments_from_path(path: dict, mat: fitz.Matrix) -> list[Segment]:
             q = item[1]
             corners = [tp(q.ul), tp(q.ur), tp(q.lr), tp(q.ll), tp(q.ul)]
             out.append(Segment(kind=SegmentKind.POLYLINE, points=corners, **common))
+    flush()
     return out
 
 
