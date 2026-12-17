@@ -1,0 +1,441 @@
+"""Main window: project tree, drawing/3D tabs, dimension table, log panel, toolbar."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+from PySide6.QtCore import QObject, QSettings, Qt, Signal
+from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtWidgets import (
+    QApplication,
+    QComboBox,
+    QDockWidget,
+    QFileDialog,
+    QFormLayout,
+    QHeaderView,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QProgressBar,
+    QPushButton,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QTreeWidget,
+    QTreeWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from app.themes import LOW_CONFIDENCE, apply_theme
+from app.widgets.drawing_view import DrawingView
+from app.workers import Job
+from core.importers import RASTER_EXTENSIONS, SUPPORTED_EXTENSIONS, load_drawing
+from core.models.drawing import DrawingDocument, Projection, Units
+from core.models.recipe import PartFamily
+
+log = logging.getLogger(__name__)
+APP_VERSION = "0.1.0-m1"
+OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
+
+DIM_COLUMNS = ["Text", "Value", "Tolerance", "Nominal used", "Source view", "Confidence", "Used by"]
+
+
+class _LogBridge(QObject, logging.Handler):
+    """Forwards log records to the GUI thread."""
+
+    message = Signal(str, int)
+
+    def __init__(self) -> None:
+        QObject.__init__(self)
+        logging.Handler.__init__(self, logging.INFO)
+        self.setFormatter(logging.Formatter("%(asctime)s  %(levelname)s  %(message)s", "%H:%M:%S"))
+
+    def emit(self, record: logging.LogRecord) -> None:  # type: ignore[override]
+        try:
+            self.message.emit(self.format(record), record.levelno)
+        except RuntimeError:  # widget already destroyed at shutdown
+            pass
+
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWindowTitle("DrawTo3D")
+        self.resize(1500, 920)
+        self.setAcceptDrops(True)
+        self.settings = QSettings("DrawTo3D", "DrawTo3D")
+        self.document: DrawingDocument | None = None
+        self._job: Job | None = None
+
+        self._build_central()
+        self._build_left_dock()
+        self._build_right_dock()
+        self._build_bottom_dock()
+        self._build_actions()
+        self._build_status_bar()
+
+        self._log_bridge = _LogBridge()
+        self._log_bridge.message.connect(self._append_log)
+        logging.getLogger().addHandler(self._log_bridge)
+        log.info("DrawTo3D %s ready. Open a drawing (PDF or DXF) to begin.", APP_VERSION)
+
+    # ------------------------------------------------------------------ layout
+    def _build_central(self) -> None:
+        self.tabs = QTabWidget()
+        self.drawing_view = DrawingView()
+        self.drawing_view.spanClicked.connect(self._on_span_clicked)
+        self.tabs.addTab(self.drawing_view, "Drawing")
+        placeholder = QLabel("3D viewer arrives in milestone M3 (revolved-part builder).")
+        placeholder.setAlignment(Qt.AlignCenter)
+        self.tabs.addTab(placeholder, "3D Model")
+        self.setCentralWidget(self.tabs)
+
+    def _build_left_dock(self) -> None:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(4, 4, 4, 4)
+        form = QFormLayout()
+        self.family_combo = QComboBox()
+        for fam in PartFamily:
+            self.family_combo.addItem(fam.value.replace("_", " ").title(), fam)
+        self.family_combo.setCurrentIndex(list(PartFamily).index(PartFamily.UNKNOWN))
+        self.family_combo.setToolTip("Automatic classification arrives in M2; you can set it by hand.")
+        self.projection_combo = QComboBox()
+        for p in Projection:
+            self.projection_combo.addItem(p.value.replace("_", " ").title(), p)
+        self.projection_combo.currentIndexChanged.connect(self._on_projection_edited)
+        self.units_combo = QComboBox()
+        for u in Units:
+            self.units_combo.addItem(u.value, u)
+        self.units_combo.currentIndexChanged.connect(self._on_units_edited)
+        form.addRow("Part family", self.family_combo)
+        form.addRow("Projection", self.projection_combo)
+        form.addRow("Units", self.units_combo)
+        lay.addLayout(form)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Item", "Value"])
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeToContents)
+        lay.addWidget(self.tree)
+        dock = QDockWidget("Project", self)
+        dock.setObjectName("dock_project")
+        dock.setWidget(w)
+        self.addDockWidget(Qt.LeftDockWidgetArea, dock)
+        self.dock_project = dock
+
+    def _build_right_dock(self) -> None:
+        self.dim_table = QTableWidget(0, len(DIM_COLUMNS))
+        self.dim_table.setHorizontalHeaderLabels(DIM_COLUMNS)
+        self.dim_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.dim_table.setAlternatingRowColors(True)
+        dock = QDockWidget("Dimensions && Recipe", self)
+        dock.setObjectName("dock_dims")
+        dock.setWidget(self.dim_table)
+        self.addDockWidget(Qt.RightDockWidgetArea, dock)
+        self.dock_dims = dock
+
+    def _build_bottom_dock(self) -> None:
+        self.log_view = QPlainTextEdit()
+        self.log_view.setReadOnly(True)
+        self.log_view.setMaximumBlockCount(5000)
+        dock = QDockWidget("Log && Validation", self)
+        dock.setObjectName("dock_log")
+        dock.setWidget(self.log_view)
+        self.addDockWidget(Qt.BottomDockWidgetArea, dock)
+        self.dock_log = dock
+
+    def _build_actions(self) -> None:
+        tb = self.addToolBar("Main")
+        tb.setObjectName("toolbar_main")
+        tb.setMovable(False)
+
+        def act(text: str, slot=None, shortcut=None, later: str | None = None) -> QAction:
+            a = QAction(text, self)
+            if shortcut:
+                a.setShortcut(QKeySequence(shortcut))
+            if slot:
+                a.triggered.connect(slot)
+            if later:
+                a.setEnabled(False)
+                a.setToolTip(f"{text}: arrives in {later}")
+            tb.addAction(a)
+            return a
+
+        self.act_open = act("Open", self.open_dialog, QKeySequence.Open)
+        act("Extract", later="M2")
+        act("Build", later="M3")
+        act("Validate", later="M4")
+        act("Compare with STEP", later="M4")
+        act("Export", later="M3")
+        tb.addSeparator()
+        act("Fit", self.drawing_view.fit, "F")
+        self.act_settings = act("Settings", self._settings_dialog)
+
+        m_file = self.menuBar().addMenu("&File")
+        m_file.addAction(self.act_open)
+        self.recent_menu = m_file.addMenu("Open recent")
+        self._refresh_recent()
+        m_file.addSeparator()
+        m_file.addAction("Exit", self.close)
+        m_view = self.menuBar().addMenu("&View")
+        for name in ("light", "dark"):
+            m_view.addAction(f"{name.title()} theme", lambda n=name: self.set_theme(n))
+        m_view.addSeparator()
+        for d in (self.dock_project, self.dock_dims, self.dock_log):
+            m_view.addAction(d.toggleViewAction())
+        m_help = self.menuBar().addMenu("&Help")
+        m_help.addAction("About", self._about)
+
+    def _build_status_bar(self) -> None:
+        sb = self.statusBar()
+        self.status_label = QLabel("No drawing")
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(220)
+        self.progress.setVisible(False)
+        self.cancel_btn = QPushButton("Cancel")
+        self.cancel_btn.setVisible(False)
+        self.cancel_btn.clicked.connect(self._cancel_job)
+        self.zoom_label = QLabel("")
+        self.drawing_view.zoomChanged.connect(lambda z: self.zoom_label.setText(f"Zoom {z:.2f} px/mm"))
+        sb.addWidget(self.status_label, 1)
+        sb.addPermanentWidget(self.zoom_label)
+        sb.addPermanentWidget(self.progress)
+        sb.addPermanentWidget(self.cancel_btn)
+
+    # ------------------------------------------------------------- open/import
+    def open_dialog(self) -> None:
+        start = self.settings.value("last_dir", str(Path.home()))
+        path, _ = QFileDialog.getOpenFileName(self, "Open drawing", start, OPEN_FILTER)
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path: str, blocking: bool = False) -> None:
+        """Import a drawing in a background thread (``blocking`` is for tests/CLI)."""
+        p = Path(path)
+        ext = p.suffix.lower()
+        if ext in RASTER_EXTENSIONS:
+            QMessageBox.information(
+                self, "Not yet supported", "Scanned drawings are handled by the raster engine (milestone M6)."
+            )
+            return
+        if ext not in SUPPORTED_EXTENSIONS:
+            QMessageBox.warning(self, "Unsupported file", f"{p.name}: unsupported file type.")
+            return
+        if self._job is not None:
+            log.warning("A job is already running.")
+            return
+        self.settings.setValue("last_dir", str(p.parent))
+        log.info("Importing %s ...", p.name)
+        if blocking:
+            self._on_loaded(load_drawing(p))
+            return
+        self._job = Job(load_drawing, p)
+        self._job.worker.progress.connect(self.progress.setValue)
+        self._job.worker.finished.connect(self._on_loaded)
+        self._job.worker.failed.connect(self._on_failed)
+        self._job.worker.cancelled.connect(lambda: log.info("Import cancelled."))
+        self._job.thread.finished.connect(self._job_done)
+        self.progress.setValue(0)
+        self.progress.setVisible(True)
+        self.cancel_btn.setVisible(True)
+        self.act_open.setEnabled(False)
+        self._job.start()
+
+    def _cancel_job(self) -> None:
+        if self._job:
+            self._job.cancel()
+
+    def _job_done(self) -> None:
+        self._job = None
+        self.progress.setVisible(False)
+        self.cancel_btn.setVisible(False)
+        self.act_open.setEnabled(True)
+
+    def _on_failed(self, message: str) -> None:
+        log.error("Import failed: %s", message)
+        QMessageBox.critical(self, "Import failed", message)
+
+    def _on_loaded(self, doc: DrawingDocument) -> None:
+        self.document = doc
+        page = doc.pages[0] if doc.pages else None
+        self.drawing_view.set_page(page)
+        self._add_recent(doc.source_path)
+        name = Path(doc.source_path).name
+        self.setWindowTitle(f"DrawTo3D – {name}")
+        if page:
+            self.status_label.setText(
+                f"{name}: {len(doc.pages)} page(s), sheet {page.width_mm:.0f} × {page.height_mm:.0f} mm, "
+                f"{len(page.segments)} segments, {len(page.texts)} text spans"
+            )
+        for w in doc.import_warnings:
+            log.warning(w)
+        self._populate_tree()
+        self._populate_dims()
+        tb = doc.title_block
+        if tb:
+            self._set_combo(self.projection_combo, tb.projection)
+            self._set_combo(self.units_combo, tb.units)
+            for f in tb.flags:
+                (log.warning if f.level in ("warning", "question") else log.info)("Title block: %s", f.message)
+            if tb.confidential:
+                log.warning(
+                    "Sheet is marked %s. AI-assist uploads will require explicit permission.", ", ".join(tb.confidential_words)
+                )
+        log.info("Import complete.")
+
+    # ----------------------------------------------------------------- panels
+    def _populate_tree(self) -> None:
+        self.tree.clear()
+        doc = self.document
+        if doc is None:
+            return
+        root = QTreeWidgetItem([Path(doc.source_path).name, doc.source_kind.value])
+        self.tree.addTopLevelItem(root)
+        pages = QTreeWidgetItem(root, ["Pages", str(len(doc.pages))])
+        for p in doc.pages:
+            QTreeWidgetItem(pages, [f"Page {p.index + 1}", f"{p.width_mm:.0f} × {p.height_mm:.0f} mm"])
+        tb = doc.title_block
+        if tb:
+            tbi = QTreeWidgetItem(root, ["Title block", ""])
+            scale = f"{tb.sheet_scale[0]:g}:{tb.sheet_scale[1]:g}" if tb.sheet_scale else None
+            gt = ", ".join(f"{k} dp ±{v:g}" for k, v in sorted(tb.general_tolerances.linear.items()))
+            if tb.general_tolerances.angular_deg is not None:
+                gt += f"{', ' if gt else ''}angle ±{tb.general_tolerances.angular_deg:g}°"
+            fields = [
+                ("Title", tb.title, "title"),
+                ("Drawing number", tb.drawing_number, "drawing_number"),
+                ("Revision", tb.revision, None),
+                ("Scale", scale, "scale"),
+                ("Units", tb.units.value, "units"),
+                ("Projection", tb.projection.value, "projection"),
+                ("General tolerances", gt or None, "general_tolerances"),
+                ("Material", tb.material, None),
+                ("Finish", tb.finish, None),
+                ("Mass", f"{tb.mass_kg:g} kg" if tb.mass_kg is not None else None, None),
+                ("Confidential", ", ".join(tb.confidential_words) or "no", None),
+            ]
+            flagged = {f.field for f in tb.flags if f.level in ("warning", "question")}
+            for label, value, key in fields:
+                it = QTreeWidgetItem(tbi, [label, value if value else "—"])
+                if key in flagged or (label == "Confidential" and tb.confidential):
+                    it.setForeground(1, LOW_CONFIDENCE)
+                    it.setToolTip(1, "; ".join(f.message for f in tb.flags if f.field == key) or "Check this value")
+            tbi.setExpanded(True)
+        QTreeWidgetItem(root, ["Views", "detected in M2"])
+        QTreeWidgetItem(root, ["Dimensions", "extracted in M2"])
+        QTreeWidgetItem(root, ["Features", "built in M3"])
+        root.setExpanded(True)
+
+    def _populate_dims(self) -> None:
+        """M1: show DIMENSION entities stored in DXF files. Text parsing is M2."""
+        self.dim_table.setRowCount(0)
+        if not self.document:
+            return
+        for page in self.document.pages:
+            for d in page.source_dimensions:
+                r = self.dim_table.rowCount()
+                self.dim_table.insertRow(r)
+                vals = [
+                    d.text_override or "<>",
+                    f"{d.measurement:.4f}" if d.measurement is not None else "",
+                    "",
+                    "",
+                    f"page {page.index + 1}",
+                    "DXF entity",
+                    "",
+                ]
+                for c, v in enumerate(vals):
+                    self.dim_table.setItem(r, c, QTableWidgetItem(v))
+
+    def _on_span_clicked(self, index: int) -> None:
+        if not self.document:
+            return
+        span = self.document.pages[0].texts[index]
+        self.drawing_view.show_bbox(span.bbox)
+        log.info(
+            "Text '%s' at (%.2f, %.2f) mm, height %.2f mm, angle %.1f°",
+            span.text,
+            span.bbox[0],
+            span.bbox[1],
+            span.size,
+            span.angle,
+        )
+
+    def _on_projection_edited(self) -> None:
+        if self.document and self.document.title_block:
+            new = self.projection_combo.currentData()
+            if new != self.document.title_block.projection:
+                self.document.title_block.projection = new
+                self.document.title_block.flags = [f for f in self.document.title_block.flags if f.field != "projection"]
+                log.info("Projection set by user: %s", new.value)
+                self._populate_tree()
+
+    def _on_units_edited(self) -> None:
+        if self.document and self.document.title_block:
+            new = self.units_combo.currentData()
+            if new != self.document.title_block.units:
+                self.document.title_block.units = new
+                self.document.title_block.flags = [f for f in self.document.title_block.flags if f.field != "units"]
+                log.info("Units set by user: %s", new.value)
+                self._populate_tree()
+
+    @staticmethod
+    def _set_combo(combo: QComboBox, value) -> None:
+        combo.blockSignals(True)
+        combo.setCurrentIndex(max(0, combo.findData(value)))
+        combo.blockSignals(False)
+
+    def _append_log(self, text: str, level: int) -> None:
+        color = "#e05050" if level >= logging.ERROR else "#f28c28" if level >= logging.WARNING else None
+        if color:
+            self.log_view.appendHtml(f'<span style="color:{color}">{_esc(text)}</span>')
+        else:
+            self.log_view.appendHtml(_esc(text))
+
+    # ------------------------------------------------------------ misc
+    def set_theme(self, name: str) -> None:
+        apply_theme(QApplication.instance(), name)
+        self.settings.setValue("theme", name)
+
+    def _settings_dialog(self) -> None:
+        QMessageBox.information(
+            self,
+            "Settings",
+            "Theme: View menu.\nAI-assist settings (API key in Windows Credential Manager, model, offline mode) arrive in M6.",
+        )
+
+    def _about(self) -> None:
+        QMessageBox.about(self, "About DrawTo3D", f"DrawTo3D {APP_VERSION}\n2D engineering drawings → 3D CAD models.")
+
+    def _add_recent(self, path: str) -> None:
+        recent = [p for p in (self.settings.value("recent", []) or []) if p != path]
+        self.settings.setValue("recent", ([path] + recent)[:10])
+        self._refresh_recent()
+
+    def _refresh_recent(self) -> None:
+        self.recent_menu.clear()
+        for p in self.settings.value("recent", []) or []:
+            self.recent_menu.addAction(p, lambda p=p: self.open_file(p))
+
+    def dragEnterEvent(self, event) -> None:  # noqa: N802
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:  # noqa: N802
+        urls = event.mimeData().urls()
+        if urls:
+            self.open_file(urls[0].toLocalFile())
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        if self._job:
+            self._job.cancel()
+            self._job.thread.wait(3000)
+        logging.getLogger().removeHandler(self._log_bridge)
+        self.settings.setValue("geometry", self.saveGeometry())
+        super().closeEvent(event)
+
+
+def _esc(s: str) -> str:
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")

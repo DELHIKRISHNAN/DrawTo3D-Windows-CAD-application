@@ -1,0 +1,19 @@
+[project]
+name = "drawto3d"
+version = "0.1.0"
+requires-python = ">=3.11"
+
+[tool.black]
+line-length = 130
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = [".venv"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E741", "UP042"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

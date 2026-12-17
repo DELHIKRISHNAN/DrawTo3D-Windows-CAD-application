@@ -1,0 +1,147 @@
+"""Vector PDF importer (PyMuPDF).
+
+Extracts every stroked/filled path (lines, beziers, rectangles, quads) and every
+text span with its exact position, rotation and size. All coordinates are
+converted from PDF points to sheet millimetres (y down).
+
+Merging of collinear segments, snapping and arc recovery are M2 work and live in
+``core.analysis``; this importer stays a faithful copy of the file.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+
+import pymupdf as fitz
+
+from core.models.drawing import DrawingDocument, Page, Segment, SegmentKind, SourceKind, TextSpan
+
+log = logging.getLogger(__name__)
+
+PT_TO_MM = 25.4 / 72.0
+BEZIER_SAMPLES = 12
+
+
+class ImportCancelled(Exception):
+    pass
+
+
+def _bezier(p0, p1, p2, p3, n: int = BEZIER_SAMPLES) -> list[tuple[float, float]]:
+    pts = []
+    for i in range(n + 1):
+        t = i / n
+        mt = 1 - t
+        x = mt**3 * p0[0] + 3 * mt**2 * t * p1[0] + 3 * mt * t**2 * p2[0] + t**3 * p3[0]
+        y = mt**3 * p0[1] + 3 * mt**2 * t * p1[1] + 3 * mt * t**2 * p2[1] + t**3 * p3[1]
+        pts.append((x, y))
+    return pts
+
+
+def _segments_from_path(path: dict, mat: fitz.Matrix) -> list[Segment]:
+    def tp(p) -> tuple[float, float]:
+        q = fitz.Point(p) * mat
+        return (q.x * PT_TO_MM, q.y * PT_TO_MM)
+
+    width = (path.get("width") or 0.0) * PT_TO_MM
+    dashes = path.get("dashes") or ""
+    dashed = bool(dashes) and not dashes.strip().startswith("[]")
+    color = path.get("color") or path.get("fill")
+    common = {"width": width, "dashed": dashed, "color": tuple(color) if color else None}
+
+    out: list[Segment] = []
+    for item in path.get("items", []):
+        op = item[0]
+        if op == "l":
+            out.append(Segment(kind=SegmentKind.LINE, points=[tp(item[1]), tp(item[2])], **common))
+        elif op == "c":
+            pts = _bezier(tp(item[1]), tp(item[2]), tp(item[3]), tp(item[4]))
+            out.append(Segment(kind=SegmentKind.BEZIER, points=pts, **common))
+        elif op == "re":
+            r = item[1]
+            corners = [tp(r.tl), tp(r.tr), tp(r.br), tp(r.bl), tp(r.tl)]
+            out.append(Segment(kind=SegmentKind.POLYLINE, points=corners, **common))
+        elif op == "qu":
+            q = item[1]
+            corners = [tp(q.ul), tp(q.ur), tp(q.lr), tp(q.ll), tp(q.ul)]
+            out.append(Segment(kind=SegmentKind.POLYLINE, points=corners, **common))
+    return out
+
+
+def _texts_from_page(page: fitz.Page, mat: fitz.Matrix) -> list[TextSpan]:
+    spans: list[TextSpan] = []
+    raw = page.get_text("rawdict")
+    for block in raw.get("blocks", []):
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            cos, sin = line.get("dir", (1.0, 0.0))
+            # PDF y is down, so a visually counter-clockwise rotation has negative sin
+            angle = round(math.degrees(math.atan2(-sin, cos)), 3) + 0.0
+            for span in line.get("spans", []):
+                text = "".join(ch.get("c", "") for ch in span.get("chars", []))
+                if not text.strip():
+                    continue
+                r = fitz.Rect(span["bbox"]) * mat
+                o = fitz.Point(span["origin"]) * mat
+                spans.append(
+                    TextSpan(
+                        text=text,
+                        bbox=(r.x0 * PT_TO_MM, r.y0 * PT_TO_MM, r.x1 * PT_TO_MM, r.y1 * PT_TO_MM),
+                        origin=(o.x * PT_TO_MM, o.y * PT_TO_MM),
+                        angle=angle,
+                        size=span.get("size", 0.0) * PT_TO_MM,
+                        font=span.get("font", ""),
+                    )
+                )
+    return spans
+
+
+def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocument:
+    """Import a vector PDF. ``progress(int)`` and ``cancelled() -> bool`` are optional."""
+    path = Path(path)
+    doc = fitz.open(path)
+    pages: list[Page] = []
+    warnings: list[str] = []
+    try:
+        for i, page in enumerate(doc):
+            if cancelled and cancelled():
+                raise ImportCancelled()
+            mat = page.rotation_matrix  # identity when the page is not rotated
+            if page.rotation:
+                warnings.append(f"Page {i + 1} is rotated {page.rotation}°; coordinates were rotated to match.")
+            segments: list[Segment] = []
+            for p in page.get_drawings():
+                segments.extend(_segments_from_path(p, mat))
+            texts = _texts_from_page(page, mat)
+            rect = page.rect  # already the rotated (displayed) size
+            pages.append(
+                Page(
+                    index=i,
+                    width_mm=rect.width * PT_TO_MM,
+                    height_mm=rect.height * PT_TO_MM,
+                    segments=segments,
+                    texts=texts,
+                )
+            )
+            if not segments and not texts:
+                warnings.append(f"Page {i + 1} has no vector content; it is probably a scan (raster engine, M6).")
+            elif not texts:
+                warnings.append(
+                    f"Page {i + 1} has geometry but no extractable text (text may be outlined); "
+                    "dimensions will need OCR or manual entry."
+                )
+            if progress:
+                progress(int(100 * (i + 1) / len(doc)))
+            log.info("PDF page %d: %d segments, %d text spans", i + 1, len(segments), len(texts))
+    finally:
+        doc.close()
+    return DrawingDocument(source_path=str(path), source_kind=SourceKind.PDF_VECTOR, pages=pages, import_warnings=warnings)
+
+
+def render_page_png(path: str | Path, page_index: int = 0, dpi: int = 200) -> bytes:
+    """Render a page to PNG bytes (used later for thumbnails and the AI engine)."""
+    with fitz.open(path) as doc:
+        pix = doc[page_index].get_pixmap(dpi=dpi)
+        return pix.tobytes("png")
