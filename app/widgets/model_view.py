@@ -3,6 +3,8 @@
 - Left-click a surface (or a row in the feature list) to see its values: diameter,
   radius, position, chamfer legs, fillet radius, area, and the drawing dimension(s)
   that produced it, with their tolerance limits.
+- "Dimensions" draws the drawing's dimensions on the model like a CAD sketch (widths above,
+  diameters to the right, radii / chamfers / angles to the left, profile in blue).
 - "Section cut" shows a quarter cut-away; "Edges" toggles the B-rep edges.
 Rendering uses a real depth buffer (VTK), so what you see is the true shape.
 """
@@ -29,7 +31,7 @@ from PySide6.QtWidgets import (
 
 log = logging.getLogger(__name__)
 
-BODY = (0.66, 0.71, 0.78)
+BODY = (0.74, 0.77, 0.81)
 CUT = (0.93, 0.55, 0.25)
 PICK = (0.10, 0.55, 0.95)
 
@@ -89,14 +91,21 @@ class ModelView(QWidget):
         self._selected: int | None = None
         self._actors = {}
         self.plotter = None
+        self._dims = None  # DimensionActors
+        self._layout = None
+        self._z_shift = 0.0
 
         bar = QHBoxLayout()
-        self.reset_btn = QPushButton("Reset view")
+        self.reset_btn = QPushButton("3D view")
+        self.side_btn = QPushButton("Side view")
+        self.side_btn.setToolTip("Look straight at the dimensions")
+        self.dims_box = QCheckBox("Dimensions")
+        self.dims_box.setChecked(True)
         self.cut_box = QCheckBox("Section cut")
         self.edges_box = QCheckBox("Edges")
         self.edges_box.setChecked(True)
         self.clear_btn = QPushButton("Clear selection")
-        for w in (self.reset_btn, self.cut_box, self.edges_box, self.clear_btn):
+        for w in (self.reset_btn, self.side_btn, self.dims_box, self.cut_box, self.edges_box, self.clear_btn):
             bar.addWidget(w)
         bar.addStretch(1)
         self.hint = QLabel("Click a surface to see its values.  Drag: rotate · Wheel: zoom · Shift+drag: pan")
@@ -130,7 +139,9 @@ class ModelView(QWidget):
         lay.addLayout(bar)
         lay.addWidget(split, 1)
 
-        self.reset_btn.clicked.connect(self.reset_camera)
+        self.reset_btn.clicked.connect(lambda: self.reset_camera())
+        self.side_btn.clicked.connect(self.side_view)
+        self.dims_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
         self.cut_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
         self.edges_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
         self.clear_btn.clicked.connect(lambda: self.select_face(None))
@@ -146,7 +157,7 @@ class ModelView(QWidget):
             self.plotter.clear()
         self._set_enabled(False)
 
-    def set_model(self, solid, dimension_use: list[dict] | None = None, title: str = "") -> None:
+    def set_model(self, solid, dimension_use: list[dict] | None = None, title: str = "", section=None) -> None:
         from core.export.preview import align_to_z
         from core.validate.face_info import describe_faces
         from core.validate.remeasure import find_axis
@@ -155,6 +166,16 @@ class ModelView(QWidget):
         self.dimension_use = dimension_use or []
         self.axis = find_axis(self.solid)
         self._infos_full = describe_faces(self.solid, self.dimension_use)
+        self._layout = None
+        if section is not None and section.part.segments:
+            from core.annotations import layout
+
+            self._layout = layout(section.part.segments, section.annotations)
+            # the model may sit at another height than the profile it was made from
+            lowest = min(p[0] for line in self._layout.profile for p in line)
+            self._z_shift = self.solid.BoundingBox().zmin - lowest
+            if abs(self._z_shift) < 1e-3:
+                self._z_shift = 0.0
         self._cut_solid = None
         self._full = self._cut = None
         self._title = title
@@ -196,15 +217,52 @@ class ModelView(QWidget):
         return infos[self._selected] if self._selected is not None and self._selected < len(infos) else None
 
     def reset_camera(self) -> None:
-        if self.plotter is not None:
-            self.plotter.view_vector((1.0, -1.0, 0.75), viewup=(0, 0, 1))
-            self.plotter.reset_camera()
-            self.plotter.camera.zoom(1.15)
-            self.plotter.render()
+        """Three-quarter view with the axis lying across the screen, as the part is drawn."""
+        self._look((0.28, 0.75, 0.6))
+
+    def side_view(self) -> None:
+        """Straight at the profile plane: the dimensions read as on a drawing."""
+        self._look((0.0, 1.0, 0.0))
+
+    def _look(self, direction) -> None:
+        if self.plotter is None:
+            return
+        self.plotter.enable_parallel_projection()
+        self.plotter.view_vector(direction, viewup=(1, 0, 0))
+        self.plotter.reset_camera()
+        self._fit_view()
+        self._face_dimensions()
+        self.plotter.render()
+
+    def _fit_view(self) -> None:
+        """Fill the window with what is shown (reset_camera leaves room for a whole sphere around it)."""
+        cam = self.plotter.camera
+        back = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        back /= np.linalg.norm(back)
+        right = np.cross(np.array(cam.GetViewUp()), back)
+        right /= np.linalg.norm(right)
+        up = np.cross(back, right)
+        corners = list(self._model().mesh.points)
+        if self._dims is not None:
+            corners += self._dims.extent
+        uv = np.array(corners) @ np.c_[right, up]
+        lo, hi = uv.min(axis=0), uv.max(axis=0)
+        mid, half = (lo + hi) / 2, (hi - lo) / 2
+        focal = np.array(cam.GetFocalPoint())
+        move = right * (mid[0] - focal @ right) + up * (mid[1] - focal @ up)
+        cam.SetFocalPoint(*(focal + move))
+        cam.SetPosition(*(np.array(cam.GetPosition()) + move))
+        w, h = self.plotter.window_size
+        cam.SetParallelScale(1.06 * max(half[1], half[0] * h / max(w, 1)))
+        self.plotter.renderer.ResetCameraClippingRange()
+
+    def _face_dimensions(self, *_):
+        if self._dims is not None:
+            self._dims.face_camera()
 
     # ------------------------------------------------------------------ internals
     def _set_enabled(self, on: bool) -> None:
-        for w in (self.reset_btn, self.cut_box, self.edges_box, self.clear_btn):
+        for w in (self.reset_btn, self.side_btn, self.dims_box, self.cut_box, self.edges_box, self.clear_btn):
             w.setEnabled(on)
 
     def _infos(self):
@@ -244,6 +302,7 @@ class ModelView(QWidget):
         iren = self.plotter.iren
         iren.add_observer("LeftButtonPressEvent", self._on_press)
         iren.add_observer("LeftButtonReleaseEvent", self._on_release)
+        self.plotter.camera.AddObserver("ModifiedEvent", self._face_dimensions)
 
     def _model(self) -> _Model:
         if self.cut_box.isChecked():
@@ -260,7 +319,7 @@ class ModelView(QWidget):
         if self._cut_solid is None:
             from core.export.preview import cutaway_box
 
-            self._cut_solid = self.solid.cut(cutaway_box(self.solid))
+            self._cut_solid = self.solid.cut(cutaway_box(self.solid, side=1))
             self._infos_cut = describe_faces(self._cut_solid, self.dimension_use, axis=self.axis)
         return self._cut_solid
 
@@ -278,16 +337,29 @@ class ModelView(QWidget):
             return
         cam = self.plotter.camera_position if keep_camera else None
         self.plotter.clear_actors()
+        self._dims = None
         colors = np.array([CUT if fi.kind == "section" else BODY for fi in model.infos])
         rgb = (colors[model.mesh.cell_data["face_id"]] * 255).astype(np.uint8)
         model.mesh.cell_data["rgb"] = rgb
         self._actors["body"] = self.plotter.add_mesh(
-            model.mesh, scalars="rgb", rgb=True, smooth_shading=True, specular=0.25, pickable=True, name="body"
+            model.mesh,
+            scalars="rgb",
+            rgb=True,
+            smooth_shading=True,
+            specular=0.15,
+            ambient=0.38,
+            diffuse=0.7,
+            pickable=True,
+            name="body",
         )
         if self.edges_box.isChecked() and model.edges is not None:
             self._actors["edges"] = self.plotter.add_mesh(
                 model.edges, color="#2b3440", line_width=1.6, pickable=False, name="edges"
             )
+        if self.dims_box.isChecked() and self._layout is not None:
+            from app.widgets.dim_actors import DimensionActors
+
+            self._dims = DimensionActors(self.plotter, self._layout, self._z_shift)
         if keep_camera and cam is not None:
             self.plotter.camera_position = cam
         else:

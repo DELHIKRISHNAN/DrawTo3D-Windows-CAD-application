@@ -14,6 +14,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from core.models.dimension import DimKind
 from core.models.drawing import Page, TextSpan
 
@@ -21,13 +23,18 @@ NUM = r"(\d+(?:\.\d*)?|\.\d+)"
 
 
 def normalise(text: str) -> str:
-    t = re.sub(r"[\x00-\x08]", "", text).upper().strip()  # symbol-font shift codes
+    t = re.sub(r"\x01#", "±", text)  # symbol-font ± (CourierStd and similar)
+    t = re.sub(r"[\x00-\x08]", "", t).upper().strip()  # symbol-font shift codes
     t = t.replace("⌀", "Ø").replace("ø", "Ø").replace("Φ", "Ø").replace("φ", "Ø")
     t = re.sub(r"(?<=\d)\s*\$", "°", t)  # some CAD fonts encode ° as $
     t = re.sub(r"(?<=\d)\s*DEG\b", "°", t)
     t = t.replace("+/-", "±").replace("+-", "±").replace("−", "-")
     t = re.sub(r"\bDIA\.?\s*", "Ø", t)
+    t = re.sub(r"(\d)\s*(±\s*[\d.]+)\s*°", r"\1°\2", t)  # 20±0.5° -> 20°±0.5
+    t = re.sub(r"°\s*(±\s*[\d.]+)\s*°", r"°\1", t)  # 20° ±0.5° -> 20°±0.5
+    t = re.sub(r"(?<=\d),(?=\d{1,3}(?!\d))", ".", t)  # decimal comma (ISO/European drawings): 20,2 -> 20.2
     t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"^([^()]*\d[^()]*?)\s*\((\d+)\s*X\)$", r"\2X \1", t)  # "R0.5 (4X)" -> "4X R0.5"
     return t
 
 
@@ -81,6 +88,9 @@ _SUFFIX_WORDS = {"MIN", "MAX", "TYP", "TYP.", "REF", "THRU", "EQ", "SP", "PCD", 
 def parse_dim_text(text: str) -> ParsedDim:
     """Parse one dimension string. Raises NotADimension for anything else."""
     t = normalise(text)
+    t = re.sub(r"^((?:\d+X\s*)?R[\d.]+)\s+R[\d.]+\s*(?:MIN|MAX)\.?$", r"\1", t)  # "R0.48 R0.40 MIN": basic size, then limit
+    if re.fullmatch(r"\d\s+PLACES?", t):  # general-tolerance table: "2 PLACE"
+        raise NotADimension(text)
     boxed = t.startswith("[") and t.endswith("]")
     if boxed:
         t = t[1:-1].strip()
@@ -90,7 +100,7 @@ def parse_dim_text(text: str) -> ParsedDim:
     if re.match(r"0\d", m.group("val")):
         raise NotADimension(text)  # "C02", "07" are revision / zone marks, not values
     rest = (m.group("rest") or "").strip()
-    words = rest.split()
+    words = [w.rstrip(".") if w.rstrip(".") in _SUFFIX_WORDS else w for w in rest.split()]  # "MIN." -> MIN
     if any(not (w in _SUFFIX_WORDS or re.fullmatch(r"[A-Z]+", w)) for w in words):
         raise NotADimension(text)
     if words and not any(w in _SUFFIX_WORDS for w in words) and len(words) > 3:
@@ -155,6 +165,8 @@ def parse_limit_pair(upper_text: str, lower_text: str) -> ParsedDim:
     if a.value is None or b.value is None or a.upper is not None or b.upper is not None:
         raise NotADimension(f"{upper_text}/{lower_text}")
     hi, lo = max(a.value, b.value), min(a.value, b.value)
+    if hi > 2 and lo < 0.5 * hi:  # two separate callouts above each other ("R0.5" over "79"), not limits
+        raise NotADimension(f"{upper_text}/{lower_text}")
     kind = a.kind if a.kind != DimKind.LINEAR else b.kind
     pd = ParsedDim(kind=kind, value=(hi + lo) / 2, upper=hi, lower=lo, multiplier=a.multiplier)
     return pd
@@ -174,6 +186,14 @@ def _is_numeric_dim_like(text: str) -> bool:
     return bool(re.search(r"\d", text))
 
 
+def _row_gap(last: TextSpan, s: TextSpan) -> float:
+    """Largest gap that still joins two spans of one dimension.  After a count ("2x ") a Ø drawn
+    as geometry sits in the gap, so allow room for it."""
+    if re.search(r"\d+\s*[xX]\s*$", last.text):
+        return 1.8 * max(s.size, 1)
+    return 0.8 * max(s.size, 1)
+
+
 def _row_merge(spans: list[TextSpan]) -> list[list[TextSpan]]:
     """Join spans on the same baseline that nearly touch ("(" "10.5" ")")."""
     spans = sorted(spans, key=lambda s: (round(s.cy, 1), s.bbox[0]))
@@ -184,7 +204,7 @@ def _row_merge(spans: list[TextSpan]) -> list[list[TextSpan]]:
             if (
                 abs(last.cy - s.cy) <= 0.3 * max(s.size, 1)
                 and abs(last.angle - s.angle) < 1
-                and -0.5 <= s.bbox[0] - last.bbox[2] <= 0.8 * max(s.size, 1)
+                and -0.5 * max(s.size, 1) <= s.bbox[0] - last.bbox[2] <= _row_gap(last, s)
             ):
                 row.append(s)
                 break
@@ -222,12 +242,22 @@ def _is_balloon(page: Page, bb: tuple[float, float, float, float], size: float) 
     return False
 
 
+_SEG_BOXES: tuple | None = None  # (segment list, bounding boxes) of the page last searched
+
+
 def _segs_in(page: Page, x0: float, y0: float, x1: float, y1: float):
-    for s in page.segments:
-        xs = [p[0] for p in s.points]
-        ys = [p[1] for p in s.points]
-        if min(xs) >= x0 and max(xs) <= x1 and min(ys) >= y0 and max(ys) <= y1:
-            yield s, xs, ys
+    global _SEG_BOXES
+    cache = _SEG_BOXES
+    if cache is None or cache[0] is not page.segments or len(cache[1]) != len(page.segments):
+        boxes = [
+            (min(p[0] for p in s.points), min(p[1] for p in s.points), max(p[0] for p in s.points), max(p[1] for p in s.points))
+            for s in page.segments
+        ]
+        cache = _SEG_BOXES = (page.segments, np.array(boxes, float).reshape(-1, 4))
+    b = cache[1]
+    for i in np.flatnonzero((b[:, 0] >= x0) & (b[:, 1] >= y0) & (b[:, 2] <= x1) & (b[:, 3] <= y1)):
+        s = page.segments[i]
+        yield s, [p[0] for p in s.points], [p[1] for p in s.points]
 
 
 def _has_vector_diameter(page: Page, bb, size: float) -> bool:
@@ -243,6 +273,37 @@ def _has_vector_diameter(page: Page, bb, size: float) -> bool:
         if len(s.points) == 2 and w > 0.3 * size and h > 0.6 * size:
             slash = True
     return loop and slash
+
+
+def _has_vector_pm(page: Page, left: TextSpan, right: TextSpan) -> bool:
+    """± drawn as strokes between two numbers: an upright crossed by one bar, with a second bar below."""
+    z = max(right.size, 1)
+    x0, x1 = left.bbox[2] - 0.5 * z, right.bbox[0] + 0.5 * z
+    ups, bars = [], []
+    for s, xs, ys in _segs_in(page, x0 - z, left.bbox[1] - 0.2 * z, x1 + z, left.bbox[3] + 0.2 * z):
+        if len(s.points) != 2:
+            continue
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        if w < 0.05 and 0.3 * z < h < 1.1 * z and x0 <= xs[0] <= x1:
+            ups.append((xs[0], min(ys), max(ys)))
+        elif h < 0.05 and 0.2 * z < w < 1.1 * z:
+            bars.append((min(xs), max(xs), ys[0]))
+    for x, _y0, _y1 in ups:
+        if len({round(b[2], 1) for b in bars if b[0] - 0.05 <= x <= b[1] + 0.05}) >= 2:
+            return True
+    return False
+
+
+def _has_vector_degree(page: Page, bb, size: float) -> bool:
+    """° drawn as a small circle at the top right of the number."""
+    for s, xs, ys in _segs_in(page, bb[2] - 0.1 * size, bb[1] - 0.4 * size, bb[2] + 0.9 * size, bb[1] + 0.6 * size):
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        closed = (
+            len(s.points) > 4 and abs(s.points[0][0] - s.points[-1][0]) < 0.05 and abs(s.points[0][1] - s.points[-1][1]) < 0.05
+        )
+        if (closed or s.kind.value in ("circle", "bezier")) and 0.12 * size < w < 0.6 * size and 0.12 * size < h < 0.6 * size:
+            return True
+    return False
 
 
 def _has_box(page: Page, bb, size: float) -> bool:
@@ -301,12 +362,65 @@ def collect_dimensions(
                 )
                 else ""
             )
-            + s.text.strip()
+            + (
+                "±"
+                if k
+                and re.match(r"\d", s.text.strip())
+                and re.search(r"\d$", row[k - 1].text.strip())
+                and _has_vector_pm(page, row[k - 1], s)
+                else ""
+            )
+            + ("Ø" if k and re.match(r"\d", s.text.strip()) and _has_vector_diameter(page, s.bbox, s.size) else "")
+            + s.text.strip().replace("\x01#", "±")
+            + ("°" if re.search(r"\d$", s.text.strip()) and _has_vector_degree(page, s.bbox, s.size) else "")
             for k, s in enumerate(row)
         )
-        items.append((re.sub(r"(?<=\d)\$", "°", re.sub(r"[\x00-\x08]", "", text)).strip(), row))
+        text = re.sub(r"(?<=\d)\$", "°", re.sub(r"[\x00-\x08]", "", text)).strip()
+        items.append((re.sub(r"°\s*[$°]", "°", text), row))  # ° found both as a glyph and as a drawn circle
     used: set[int] = set()
     out: list[DimCandidate] = []
+
+    # value followed by stacked deviations ("39.96" then "+0.02" over "-0.01", or "24.44" then "0" over "-0.5")
+    dev_re = re.compile(r"^[+\-]?\s*(?:\d+(?:\.\d*)?|\.\d+)°?$")
+    for i, (ti, ri) in enumerate(items):
+        if i in used or not _is_numeric_dim_like(ti) or dev_re.match(ti.replace(" ", "")) and ti.strip()[:1] in "+-":
+            continue
+        bi = _bbox(ri)
+        size = ri[0].size
+        right = [
+            (j, tj, _bbox(rj))
+            for j, (tj, rj) in enumerate(items)
+            if j != i
+            and j not in used
+            and dev_re.match(tj.replace(" ", ""))
+            and -0.3 * size <= _bbox(rj)[0] - bi[2] <= 1.2 * size
+            and abs(rj[0].size - size) <= 0.3 * size
+        ]
+        tops = [r for r in right if r[2][1] < bi[1] and bi[1] - r[2][1] < 0.9 * size]
+        bots = [r for r in right if r[2][1] > bi[1] and r[2][1] - bi[1] < 0.9 * size]
+        if not tops or not bots:
+            continue
+        top, bot = min(tops, key=lambda r: bi[1] - r[2][1]), min(bots, key=lambda r: r[2][1] - bi[1])
+        try:
+            base = parse_dim_text(ti)
+            up = float(top[1].replace(" ", "").rstrip("°"))
+            lo = float(bot[1].replace(" ", "").rstrip("°"))
+        except (NotADimension, ValueError):
+            continue
+        if base.value is None or base.upper is not None or up < lo:
+            continue
+        hi_v, lo_v = base.value + up, base.value + lo
+        base.upper, base.lower, base.value = hi_v, lo_v, (hi_v + lo_v) / 2
+        if (top[1] + bot[1]).count("°") and base.kind == DimKind.LINEAR:
+            base.kind = DimKind.ANGLE
+        bb = (bi[0], min(bi[1], top[2][1]), max(top[2][2], bot[2][2]), max(bi[3], bot[2][3]))
+        if excluded(bb):
+            continue
+        _finish(page, base, bb, size)
+        out.append(
+            DimCandidate(base, f"{ti} {top[1].strip()}/{bot[1].strip()}", bb, ri + items[top[0]][1] + items[bot[0]][1], 0.95)
+        )
+        used.update((i, top[0], bot[0]))
 
     # stacked limit pairs: same left edge (or same right edge), same size, one line apart
     for i, (ti, ri) in enumerate(items):
@@ -329,8 +443,27 @@ def collect_dimensions(
             bb = (min(bi[0], bj[0]), bi[1], max(bi[2], bj[2]), bj[3])
             if excluded(bb) or (pd.upper.is_integer() and pd.lower.is_integer() and "." not in ti + tj):
                 continue  # integer pairs are balloon / item numbers, not limit dimensions
+            raw = f"{ti}/{tj}"
+            mid = (bb[1] + bb[3]) / 2
+            for k, (tk, rk) in enumerate(items):  # "4X R" to the left, "X 45°" to the right of the pair
+                bk = _bbox(rk)
+                if k in (i, j) or k in used or abs((bk[1] + bk[3]) / 2 - mid) > 0.5 * size:
+                    continue
+                nk = normalise(tk)
+                m = re.fullmatch(r"(?:(\d+)\s*X)?\s*(Ø|R)?", nk)
+                if m and nk and -0.5 * size <= bi[0] - bk[2] <= 1.8 * size:
+                    pd.multiplier = int(m.group(1) or pd.multiplier)
+                    if m.group(2):
+                        pd.kind = DimKind.RADIUS if m.group(2) == "R" else DimKind.DIAMETER
+                    raw = f"{tk.strip()} {raw}"
+                    used.add(k)
+                m = re.fullmatch(r"X\s*(\d+(?:\.\d+)?)\s*°", nk)
+                if m and -0.5 * size <= bk[0] - bb[2] <= 1.8 * size:
+                    pd.kind, pd.angle_deg = DimKind.CHAMFER, float(m.group(1))
+                    raw = f"{raw} {tk.strip()}"
+                    used.add(k)
             _finish(page, pd, bb, size)
-            out.append(DimCandidate(pd, f"{ti}/{tj}", bb, ri + rj, 0.95))
+            out.append(DimCandidate(pd, raw, bb, ri + rj, 0.95))
             used.update((i, j))
             break
 

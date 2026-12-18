@@ -237,3 +237,203 @@ if __name__ == "__main__":
     print(make_sample_pdf(out / "sample_bush.pdf"))
     print(make_sample_dxf(out / "sample_bush.dxf"))
     print(make_section_pdf(out / "sample_flanged_bush.pdf"))
+
+
+# --------------------------------------------------------------------------- generic revolved drawings
+def revolved_truth(profile):
+    """CadQuery solid of a closed half profile [(z, r), ...] revolved about Z (the ground truth)."""
+    import cadquery as cq
+
+    wp = cq.Workplane("XZ").polyline([(r, z) for z, r in profile]).close()
+    return wp.revolve(360, (0, 0, 0), (0, 1, 0)).val()
+
+
+def make_revolved_pdf(
+    path: str | Path,
+    profile: list[tuple[float, float]],
+    *,
+    vertical: bool = False,
+    scale: float = 1.0,
+    label: str = "SECT A-A",
+    title: str = "TEST PART",
+    material: str = "STEEL C45",
+    chamfer: tuple[int, float] | None = None,
+    tol: str = "pm",  # pm | limits
+    draw_error: float = 1.0,  # >1: linework drawn slightly off-scale (dimension text stays exact)
+    fillet_note: str | None = None,
+    hatched: bool = False,  # every stroke in one width, cut material marked by 45° hatching only
+) -> Path:
+    """Dimensioned full-section drawing of any revolved half profile (straight sides).
+
+    Ø for every cylinder, a chain of axial dimensions from the left end, an optional
+    chamfer callout; silhouette (visible far-side) edges are drawn across the axis.
+    """
+    from shapely.geometry import LineString, Polygon
+
+    doc = fitz.open()
+    page = doc.new_page(width=297 * MM, height=210 * MM)
+    cx, cy = 140.0, 100.0
+    zs = [z for z, _ in profile]
+    zmid = (min(zs) + max(zs)) / 2
+
+    def P(z, r):
+        u, v = (z - zmid) * scale * draw_error, r * scale * draw_error
+        return _p(cx + v, cy - u) if vertical else _p(cx + u, cy - v)
+
+    def S(x, y):  # sheet position offset in view coordinates (u along axis, v radial)
+        return (cx + y, cy - x) if vertical else (cx + x, cy - y)
+
+    heavy = page.new_shape()
+    n = len(profile)
+    for sg in (1, -1):
+        for i in range(n):
+            (z0, r0), (z1, r1) = profile[i], profile[(i + 1) % n]
+            if abs(r0) < 1e-9 and abs(r1) < 1e-9:
+                continue  # on the axis: inside the solid in a full section
+            heavy.draw_line(P(z0, sg * r0), P(z1, sg * r1))
+    # far-side visible edges: at every profile z where the hole boundary has a vertex
+    poly = Polygon(profile)
+    for z in sorted({z for z, _ in profile}):
+        cut = poly.intersection(LineString([(z, -1), (z, 1e4)]))
+        rmin = cut.bounds[1] if not cut.is_empty else 0
+        if rmin > 1e-6:
+            heavy.draw_line(P(z, rmin), P(z, -rmin))
+    if hatched:
+        c_max = 2 * max(r for _, r in profile) + max(zs)
+        for sg in (1, -1):
+            half_poly = Polygon([(z, sg * r) for z, r in profile])
+            for k in range(int(2 * c_max / 2.5)):
+                c = -c_max + 2.5 * k + 0.4
+                cut = half_poly.intersection(LineString([(-500, c - 500), (500, c + 500)]))
+                for g in getattr(cut, "geoms", [cut]):
+                    if g.length > 1e-6:
+                        (za, ra), (zb, rb) = g.coords[0], g.coords[-1]
+                        heavy.draw_line(P(za, ra), P(zb, rb))
+    heavy.finish(width=(0.3 if hatched else 0.5) * MM, color=(0, 0, 0), closePath=False)
+    heavy.commit()
+    thin = page.new_shape()
+    a0, a1 = S(-(max(zs) - min(zs)) / 2 * scale - 6, 0), S((max(zs) - min(zs)) / 2 * scale + 6, 0)
+    thin.draw_line(_p(*a0), _p(*a1))
+    thin.draw_rect(fitz.Rect(10 * MM, 10 * MM, 287 * MM, 200 * MM))
+    thin.finish(width=(0.3 if hatched else 0.18) * MM, color=(0, 0, 0))
+    thin.commit()
+
+    def text(x, y, s, size=3.5):
+        page.insert_text(_p(x, y), s, fontsize=size * MM, fontname="helv")
+
+    def tolerance(v):
+        if tol == "limits":
+            return [f"{v + 0.05:.2f}", f"{v - 0.05:.2f}"]
+        return [f"{v:g}±0.1"]
+
+    # Ø for every axial (constant r) side
+    radii = sorted(
+        {
+            round(r0, 6)
+            for (z0, r0), (z1, r1) in zip(profile, profile[1:] + profile[:1], strict=True)
+            if abs(r0 - r1) < 1e-9 and r0 > 1e-9
+        }
+    )
+    rmax = max(r for _, r in profile) * scale * draw_error
+    half = (max(zs) - min(zs)) / 2 * scale * draw_error
+    for k, r in enumerate(radii):
+        lines = tolerance(2 * r)
+        lines[0] = "Ø" + lines[0]
+        x, y = S(half + 8 + 22 * (k % 2), rmax - 6 - 9 * k) if not vertical else S(rmax + 6 - 10 * k, half + 10 + 20 * (k % 2))
+        for j, s in enumerate(lines):
+            text(x, y + 3.6 * j, s)
+    # chain of axial dimensions from the left end (z min)
+    zl = sorted(
+        {round(z0, 6) for (z0, r0), (z1, r1) in zip(profile, profile[1:] + profile[:1], strict=True) if abs(z0 - z1) < 1e-9}
+    )
+    for k, z in enumerate(zl[1:]):
+        lines = tolerance(z - zl[0])
+        x, y = S(-half + 4 + 14 * k, rmax + 8 + 8 * (k % 2)) if not vertical else S(-half - 10 - 9 * k, -rmax - 20 - 16 * (k % 2))
+        for j, s in enumerate(lines):
+            text(x, y + 3.6 * j, s)
+    if chamfer:
+        x, y = S(-half - 4, -rmax - 10) if not vertical else S(half + 6, -rmax - 25)
+        text(x, y, f"{chamfer[0]}X {chamfer[1]:g} X 45°")
+    if fillet_note:
+        text(*(S(-half - 4, -rmax - 16) if not vertical else S(half + 6, -rmax - 35)), fillet_note)
+    lx, ly = S(-half - 25, 0) if vertical else S(-6, -rmax - 18)
+    if label:
+        text(lx - 5 if not vertical else cx - 8, (cy + half + 18) if vertical else ly, label, 5)
+    text(200, 180, f"TITLE: {title}")
+    text(200, 185, f"MATERIAL: {material}")
+    text(200, 190, f"SCALE {scale:g}:1" if scale >= 1 else f"SCALE 1:{1 / scale:g}")
+    text(200, 195, "DIMENSIONS IN MM   THIRD ANGLE PROJECTION")
+    doc.save(str(path))
+    doc.close()
+    return Path(path)
+
+
+# --------------------------------------------------------------------------- detail views
+DETAIL_TRUTH = [(0, 10), (40, 10), (40, 20), (22, 20), (22, 19), (18, 19), (18, 20), (0, 20)]  # groove 4 wide, 1 deep
+
+
+def make_detail_pdf(path: str | Path, *, simplified: bool = True, detail_scale: float = 5.0) -> Path:
+    """A tube whose 4 mm wide, 1 mm deep OD groove is too small to show in the 1:1 section:
+    the section draws a plain outside line (``simplified``) and circle 'B' points at a
+    5:1 detail that shows the groove with its dimensions."""
+    from shapely.geometry import Polygon, box
+
+    doc = fitz.open()
+    page = doc.new_page(width=297 * MM, height=210 * MM)
+    cx, cy = 80.0, 90.0  # sheet position of z = 20 (mid length), r = 0
+
+    def P(z, r):
+        return _p(cx + (z - 20), cy - r)
+
+    main_prof = [(0, 10), (40, 10), (40, 20), (0, 20)] if simplified else DETAIL_TRUTH
+    heavy = page.new_shape()
+    for sg in (1, -1):
+        for (z0, r0), (z1, r1) in zip(main_prof, main_prof[1:] + main_prof[:1], strict=True):
+            heavy.draw_line(P(z0, sg * r0), P(z1, sg * r1))
+    for z in (0, 40):  # far-side edges across the bore
+        heavy.draw_line(P(z, 10), P(z, -10))
+    heavy.finish(width=0.5 * MM, color=(0, 0, 0), closePath=False)
+    heavy.commit()
+    thin = page.new_shape()
+    thin.draw_line(_p(cx - 26, cy), _p(cx + 26, cy))
+    thin.draw_circle(P(20, 18.5), 5 * MM)  # detail circle B on the main view
+    thin.draw_rect(fitz.Rect(10 * MM, 10 * MM, 287 * MM, 200 * MM))
+    thin.finish(width=0.18 * MM, color=(0, 0, 0))
+    thin.commit()
+
+    def text(x, y, s, size=3.5):
+        page.insert_text(_p(x, y), s, fontsize=size * MM, fontname="helv")
+
+    text(cx + 4, cy - 26, "B")
+    text(cx + 24, cy - 14, "Ø40±0.1")
+    text(cx + 24, cy + 4, "Ø20±0.05")
+    text(cx - 6, cy - 24, "40±0.1")
+    text(cx - 12, cy + 34, "SECT A-A", 5)
+
+    # detail B at 5:1: the window z 15..25, r 16..20 of the true profile (closed by break lines)
+    window = box(15, 16, 25, 20.5)
+    region = Polygon(DETAIL_TRUTH).intersection(window)
+    dx, dy = 200.0, 90.0  # sheet position of the window centre (z = 20, r = 18)
+    n = detail_scale
+
+    def Q(z, r):
+        return _p(dx + (z - 20) * n, dy - (r - 18) * n)
+
+    det = page.new_shape()
+    ring = list(region.exterior.coords)
+    for a, b in zip(ring, ring[1:], strict=False):
+        det.draw_line(Q(*a), Q(*b))
+    det.finish(width=0.5 * MM, color=(0, 0, 0), closePath=False)
+    det.commit()
+    text(dx - 30, dy - 16, "Ø38±0.05")
+    text(dx - 6, dy - 26, "4±0.05")
+    text(dx + 28, dy - 6, "22±0.05")
+    text(dx - 12, dy + 22, "DETAIL B", 5)
+    text(dx - 10, dy + 28, "SCALE 5:1", 3.5)
+    text(200, 180, "TITLE: GROOVED TUBE")
+    text(200, 185, "MATERIAL: STEEL C45")
+    text(200, 190, "SCALE 1:1")
+    text(200, 195, "DIMENSIONS IN MM   THIRD ANGLE PROJECTION")
+    doc.save(str(path))
+    doc.close()
+    return Path(path)

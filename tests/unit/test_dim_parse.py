@@ -116,3 +116,28 @@ def test_limit_pairs_build_at_mid_band(up, low, nominal):
 def test_min_max_flagged_for_review():
     assert parse_dim_text("4X R1.5 MIN").flags
     assert parse_dim_text("8X 0.25 X 45° MAX").flags
+
+
+@pytest.mark.parametrize(
+    "text, kind, value, mult",
+    [
+        ("5x 20° ±0.5°", DimKind.ANGLE, 20.0, 5),
+        ("5x 20±0.5°", DimKind.ANGLE, 20.0, 5),
+        ("R0,5 (4X)", DimKind.RADIUS, 0.5, 4),
+        ("11X R0.48 R0.40 MIN", DimKind.RADIUS, 0.48, 11),
+        ("54,98", DimKind.LINEAR, 54.98, 1),
+    ],
+)
+def test_callout_styles_from_other_cad_systems(text, kind, value, mult):
+    d = parse_dim_text(text)
+    assert (d.kind, d.value, d.multiplier) == (kind, pytest.approx(value), mult)
+
+
+def test_tolerance_table_row_is_not_a_dimension():
+    with pytest.raises(NotADimension):
+        parse_dim_text("2 PLACE")
+
+
+def test_callouts_above_each_other_are_not_limits():
+    with pytest.raises(NotADimension):
+        parse_limit_pair("79", "R0.5")

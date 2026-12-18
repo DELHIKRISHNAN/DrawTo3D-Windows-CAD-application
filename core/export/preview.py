@@ -32,11 +32,11 @@ def align_to_z(shape: cq.Shape) -> cq.Shape:
     return _transform(moved, np.eye(3), np.array([0.0, 0.0, -(bb.zmin + bb.zmax) / 2]))  # mid-length at z = 0
 
 
-def cutaway_box(shape: cq.Shape) -> cq.Solid:
-    """For a Z-axis solid: box removing the quarter x>0, y<0 (it faces the default camera)."""
+def cutaway_box(shape: cq.Shape, side: int = -1) -> cq.Solid:
+    """For a Z-axis solid: box removing the quarter x>0 on one side of y = 0 (the side facing the camera)."""
     bb = shape.BoundingBox()
     big = 4 * max(bb.xlen, bb.ylen, bb.zlen)
-    return cq.Solid.makeBox(big, big, big, cq.Vector(0, -big, -big / 2))
+    return cq.Solid.makeBox(big, big, big, cq.Vector(0, -big if side < 0 else 0, -big / 2))
 
 
 def _mesh(shape: cq.Shape, axis_dir, tol=0.005, angular=0.08):

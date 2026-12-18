@@ -136,3 +136,11 @@ def test_latest_revision_from_revision_table():
     spans += [_tspan(r, 679.1, 31.9 + 6 * k, 684.9, 37.5 + 6 * k, 3.25) for k, r in enumerate(rows)]
     spans.append(_tspan("A", 829.9, 551.7, 834.3, 564.2, 7.35))  # zone letter far below: not part of the table
     assert latest_revision(_tpage(spans)) == "G01"
+
+
+def test_mass_units():
+    from core.analysis.titleblock import parse_mass_kg
+
+    assert parse_mass_kg(["CALCULATED WEIGHT: 188gms"]) == 0.188
+    assert parse_mass_kg(["ESTIMATED WEIGHT BEFORE PAINT: 551 grams"]) == 0.551
+    assert parse_mass_kg(["ESTIMATED MASS: 0.279 kg"]) == 0.279

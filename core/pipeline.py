@@ -30,8 +30,12 @@ class ConversionResult:
     dimension_use: list[dict] = field(default_factory=list)
     comparison: dict | None = None
     preview_png: Path | None = None
+    section: object = None  # SectionResult the model was built from (for verification)
+    verification: dict | None = None  # strict check of the model against its drawing
 
     def report(self) -> dict:
+        from core.validate.drawing_check import public
+
         part = self.recipe.revolved
         return {
             "source": self.recipe.source_drawing,
@@ -45,6 +49,7 @@ class ConversionResult:
             "derivation": part.info if part else [],
             "profile": [s.model_dump() for s in part.segments] if part else [],
             "comparison": self.comparison,
+            "verification": public(self.verification),
         }
 
 
@@ -92,6 +97,8 @@ def convert(
                 }
             )
     except SectionError as exc:
+        if "scanned" in str(exc):
+            raise RuntimeError(str(exc)) from exc
         raise RuntimeError(
             f"{exc} Drawings without a dimensioned section view need the wireframe path, "
             "which asks for a scale reference (overall Ø or length) in the GUI."
@@ -124,7 +131,7 @@ def convert(
     checks["diameters"] = sorted({round(2 * f.radius, 4) for f in faces if f.kind == "cylinder"})
     checks["fillet_radii"] = sorted({round(f.radius, 4) for f in faces if f.kind == "torus"})
 
-    res = ConversionResult(recipe=recipe, solid=solid, timings=t, checks=checks, dimension_use=dim_use)
+    res = ConversionResult(recipe=recipe, solid=solid, timings=t, checks=checks, dimension_use=dim_use, section=sec)
     if step_path:
         t3 = time.perf_counter()
         name = (
@@ -133,6 +140,19 @@ def convert(
         res.step_path = export_step(solid, step_path, name)
         t["export"] = time.perf_counter() - t3
     progress(75)
+    if cancelled():
+        raise RuntimeError("Cancelled")
+
+    from core.validate.drawing_check import verify
+
+    t5 = time.perf_counter()
+    try:
+        res.verification = verify(res, page)
+    except Exception as exc:  # noqa: BLE001 - the model stands, but say clearly that it was not checked
+        log.exception("Check against the drawing failed")
+        res.verification = {"verdict": "NOT CHECKED", "reason": f"The check stopped with an error: {exc}"}
+    t["verify"] = time.perf_counter() - t5
+    progress(90)
 
     if reference_step:
         from core.validate.compare_step import compare, load_step
@@ -182,6 +202,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"STEP:   {res.step_path}")
     print(f"Report: {rep}")
     print(f"Checks: {json.dumps(res.checks, default=str)}")
+    from core.validate.drawing_check import VERDICT_TEXT, reasons
+
+    print(f"Check:  {VERDICT_TEXT[res.verification['verdict']]}")
+    for r in reasons(res.verification):
+        print(f"  {r}")
     if res.comparison:
         c = res.comparison
         print(

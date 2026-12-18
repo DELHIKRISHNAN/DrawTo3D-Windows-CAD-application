@@ -241,7 +241,9 @@ def parse_general_tolerances(rows: list[str]) -> GeneralTolerances:
 
 def parse_mass_kg(rows: list[str]) -> float | None:
     for row in rows:
-        m = re.search(r"\b(?:MASS|WEIGHT|WT\.?)\s*[:=]?\s*" + NUM + r"\s*(KG|G|GRAMS?|LBS?|LB)?\b", row.upper())
+        m = re.search(
+            r"\b(?:MASS|WEIGHT|WT\.?)(?:\s+[A-Z]+){0,3}\s*[:=]?\s*" + NUM + r"\s*(KGS?|G|GMS?|GRAMS?|LBS?|LB)?\b", row.upper()
+        )
         if m:
             v = float(m.group(1))
             unit = (m.group(2) or "KG").upper()

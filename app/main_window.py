@@ -31,17 +31,19 @@ from PySide6.QtWidgets import (
 )
 
 from app.themes import LOW_CONFIDENCE, apply_theme
+from app.widgets.check_view import STATUS_COLOR
 from app.widgets.drawing_view import DrawingView
 from app.workers import Job
 from core.importers import RASTER_EXTENSIONS, SUPPORTED_EXTENSIONS, load_drawing
 from core.models.drawing import DrawingDocument, Projection, Units
 from core.models.recipe import PartFamily
+from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
 APP_VERSION = "0.3.0"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
-DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for"]
+DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for", "Check"]
 
 
 class _LogBridge(QObject, logging.Handler):
@@ -93,6 +95,10 @@ class MainWindow(QMainWindow):
 
         self.model_view = ModelView()
         self.tabs.addTab(self.model_view, "3D Model")
+        from app.widgets.check_view import CheckView
+
+        self.check_view = CheckView()
+        self.tabs.addTab(self.check_view, "Check")
         self.setCentralWidget(self.tabs)
 
     def _build_left_dock(self) -> None:
@@ -291,11 +297,16 @@ class MainWindow(QMainWindow):
     def _on_converted(self, res) -> None:
         import json
 
+        from core.validate.drawing_check import VERDICT_TEXT, reasons
+
         self.last_conversion = res
         self._show_conversion(res)
         rep = Path(res.step_path).with_suffix(".report.json")
         rep.write_text(json.dumps(res.report(), indent=2, default=str), encoding="utf-8")
         c = res.checks
+        check = res.verification or {"verdict": "NOT CHECKED", "reason": "No check was run."}
+        verdict, why = VERDICT_TEXT[check["verdict"]], reasons(check)
+        level = {"PASS": logging.INFO, "FAIL": logging.ERROR}.get(check["verdict"], logging.WARNING)
         lines = [
             f"STEP written: {res.step_path}",
             f"Report: {rep}",
@@ -319,17 +330,28 @@ class MainWindow(QMainWindow):
         lines += info
         for line in lines:
             log.info(line)
+        log.log(level, "Check against the drawing: %s", verdict)
+        for r in why:
+            log.info("  %s", r)
         for n in notes:
             log.warning("Review: %s", n)
-        QMessageBox.information(
-            self, "Conversion complete", "\n".join(lines) + ("\n\nPlease review:\n• " + "\n• ".join(notes) if notes else "")
-        )
+        text = f"{verdict}\n• " + "\n• ".join(why) + "\n\n" + "\n".join(lines)
+        if notes:
+            text += "\n\nPlease review:\n• " + "\n• ".join(notes)
+        if check["verdict"] == "FAIL":
+            QMessageBox.warning(self, "Converted, but the check failed", text + "\n\nDo not use this STEP file as it is.")
+        else:
+            QMessageBox.information(self, "Conversion complete", text)
 
     def _show_conversion(self, res) -> None:
         """Model tab, part family, dimension 'Used for' column and tree after a conversion."""
         tb = res.recipe.title_block
         title = " ".join(x for x in ((tb.drawing_number if tb else None), (tb.title if tb else None)) if x)
-        self.model_view.set_model(res.solid, res.dimension_use, title or Path(res.recipe.source_drawing).stem)
+        self.model_view.set_model(res.solid, res.dimension_use, title or Path(res.recipe.source_drawing).stem, res.section)
+        self.check_view.set_result(res.verification)
+        verdict = (res.verification or {}).get("verdict", "NOT CHECKED")
+        mark = {"PASS": "✓", "FAIL": "✗"}.get(verdict, "!")
+        self.tabs.setTabText(self.tabs.indexOf(self.check_view), f"Check {mark}")
         self.tabs.setCurrentWidget(self.model_view)
         self._set_combo(self.family_combo, res.recipe.family)
         used = {d["text"]: d["used_for"] for d in res.dimension_use}
@@ -338,6 +360,19 @@ class MainWindow(QMainWindow):
             item = self.dim_table.item(r, 0)
             if item and item.text() in used:
                 self.dim_table.setItem(r, col, QTableWidgetItem(used[item.text()]))
+        # same text can occur twice on a sheet: hand the results out in sheet order
+        results: dict[str, list[dict]] = {}
+        for d in (res.verification or {}).get("dimensions", []):
+            results.setdefault(d["text"], []).append(d)
+        col = DIM_COLUMNS.index("Check")
+        for r in range(self.dim_table.rowCount()):
+            item = self.dim_table.item(r, 0)
+            if item and results.get(item.text()):
+                d = results[item.text()].pop(0)
+                cell = QTableWidgetItem(STATUS_TEXT[d["status"]])
+                cell.setForeground(STATUS_COLOR[d["status"]])
+                cell.setToolTip(d.get("why") or (f"Model: {d['measured']:g}" if d["measured"] is not None else ""))
+                self.dim_table.setItem(r, col, cell)
         self._populate_tree()
 
     def _cancel_job(self) -> None:
@@ -359,6 +394,8 @@ class MainWindow(QMainWindow):
 
     def _on_loaded(self, doc: DrawingDocument) -> None:
         self.document = doc
+        self.check_view.clear()  # the old result belongs to the previous drawing
+        self.tabs.setTabText(self.tabs.indexOf(self.check_view), "Check")
         self.act_convert.setEnabled(True)
         self.act_compare.setEnabled(True)
         page = doc.pages[0] if doc.pages else None

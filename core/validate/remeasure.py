@@ -111,6 +111,7 @@ def measure_faces(shape: cq.Shape) -> list[FaceMeasure]:
 _DENSITY_KEYS = [
     (r"stainless|\b30[34]\b|\b316\b|\b17-4", 8.0),
     (r"\b10[0-9]{2}\b|\b11[0-9]{2}\b|\b12L14\b|\b4140\b|\b4340\b|\bC45\b|\bS355\b|GB/T-699|\bsteel\b", 7.87),
+    (r"\bS20C\b|\bSUM2\d|\bSAE J403\b", 7.87),
     (r"cast iron|\bGG\d|\bGJL|\bGJS", 7.2),
     (r"alumin|\b6061\b|\b6082\b|\b7075\b|\b2024\b", 2.70),
     (r"brass|\bCuZn", 8.5),

@@ -77,6 +77,41 @@ dimensioned production drawing. That drawing is confidential, so it is not in th
 symmetric difference must be empty. One test draws the sample 0.8 % off scale and checks that
 the dimensions still win.
 
+**Different designs.** `tests/integration/test_revolved_variety.py` generates 13 different
+revolved-part drawings from known profiles and converts each back to exactly that solid
+(volume to 1e-6). The set covers:
+
+- tubes, spools, stepped bores, solid shafts (no bore) and conical sides;
+- the axis drawn horizontal or vertical;
+- views drawn at 2:1 and 1:2;
+- ± and limit tolerances;
+- section labels written as `SECT A-A`, `SECTION VIEW B-B`, or missing altogether;
+- linework drawn 3 % off scale, and a sheet whose stated scale is wrong.
+
+**Dimensions on the model.** The 3D Model tab draws the dimensions on the part like a CAD
+sketch: widths above, diameters to the right, radii, chamfers and angles to the left, the
+profile in blue. The values are those of the built model; grey ones were only used as a
+cross-check. *3D view* and *Side view* turn the part, *Dimensions* hides them.
+
+**Check against the drawing.** Every conversion is checked, and the result is shown in the
+result dialog, the **Check** tab and the JSON report: the model is cut through its axis and
+compared with the drawn section (0.1 mm), the dimensions it used are re-measured on the solid,
+and its weight is compared with the one on the sheet (3 %). The verdict is *passed*,
+*passed, please check* (for example when a callout differs from what is drawn) or *failed*.
+Dimensions that could not be tied to a feature are listed as *not checked*, never as passed.
+
+**Detail views.** Enlarged details such as `DETAIL B  SCALE 5:1` or
+`VIEW IN CIRCLE C  SCALE 10:1` are found and placed onto the section, either by matching
+their lines or by the detail circle drawn on the main view. Where the main view simplifies a
+feature, the detail's geometry and the dimensions written next to it are used instead. Where
+both views show the same thing, the detail serves as a cross-check.
+`tests/integration/test_detail_views.py` checks a groove that is shown only in a 5:1 detail.
+Angle callouts (groove angles, flank angles) are checked against the drawn profile.
+
+When a view is not drawn to scale, the one factor that makes most dimensions agree is found
+and applied, and the change is flagged. A flat plate is refused rather than built as a revolved
+part.
+
 ## How conversion works
 
 1. **Import.** Vector paths and text spans come from the PDF (PyMuPDF) or the DXF (ezdxf), in
@@ -165,8 +200,11 @@ calls.
 
 ## Known limitations
 
-- Only revolved parts (Family A) are supported, from a section view. Prismatic and sheet-metal
-  parts come later.
+- Only revolved parts (Family A) are supported, from a section view with straight sides,
+  fillets and chamfers. Prismatic parts (plates, brackets, housings), sheet metal, threads,
+  grooves for keys or circlips, and cross holes are not built yet. A drawing of such a part is
+  refused with a message rather than built wrongly.
+- A feature that is drawn but not dimensioned is taken from the drawing geometry and flagged.
 - MIN/MAX callouts are built at the stated value and flagged for confirmation.
 - Basic dimensions to construction points (not profile corners) are cross-checks only.
 - General-tolerance values that are drawn as graphics rather than text are flagged, not read.
