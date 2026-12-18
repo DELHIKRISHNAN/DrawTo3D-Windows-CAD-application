@@ -24,10 +24,10 @@ VERDICT_COLOR = {"PASS": GREEN, "PASS WITH CHECKS": ORANGE, "FAIL": RED, "NOT CH
 
 def _range(lo, hi) -> str:
     if not np.isfinite(hi):
-        return f"≥ {lo:g}"
+        return f"≥ {lo:.10g}"
     if not np.isfinite(lo):
-        return f"≤ {hi:g}"
-    return f"{lo:g} – {hi:g}"
+        return f"≤ {hi:.10g}"
+    return f"{lo:.10g} – {hi:.10g}"
 
 
 class OutlinePlot(QWidget):
@@ -100,8 +100,8 @@ class CheckView(QWidget):
         self.summary.setWordWrap(True)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.plot = OutlinePlot()
-        self.table = QTableWidget(0, 5)
-        self.table.setHorizontalHeaderLabels(["Dimension", "Type", "Allowed", "Model", "Result"])
+        self.table = QTableWidget(0, 6)
+        self.table.setHorizontalHeaderLabels(["On the drawing", "Type", "Allowed", "Built to", "Model", "Result"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
@@ -135,7 +135,7 @@ class CheckView(QWidget):
         self.summary.setText("\n".join("• " + r for r in reasons(v)))
         self.plot.set_profile(v.get("profile"))
         # problems first, then what could not be checked, then the passes
-        order = {"FAIL": 0, "UNVERIFIED": 1, "PASS": 2}
+        order = {"FAIL": 0, "CHECK": 1, "UNVERIFIED": 2, "PASS": 3}
         rows = sorted(v.get("dimensions", []), key=lambda d: order[d["status"]])
         self.table.setRowCount(len(rows))
         for r, d in enumerate(rows):
@@ -143,12 +143,13 @@ class CheckView(QWidget):
                 d["text"],
                 d["kind"],
                 _range(d["lower"], d["upper"]),
-                "–" if d["measured"] is None else f"{d['measured']:g}",
+                f"{d['target']:.10g}",
+                "–" if d["measured"] is None else f"{d['measured']:.10g}",
                 STATUS_TEXT[d["status"]],
             ]
             for c, val in enumerate(vals):
                 it = QTableWidgetItem(val)
                 it.setToolTip(d.get("why") or d.get("drove") or "")
-                if c == 4:
+                if c == 5:
                     it.setForeground(STATUS_COLOR[d["status"]])
                 self.table.setItem(r, c, it)

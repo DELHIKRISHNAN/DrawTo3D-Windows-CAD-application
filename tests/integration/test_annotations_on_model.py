@@ -14,7 +14,7 @@ def test_every_driving_dimension_is_placed(tmp_path, kw):
     res = convert(str(make_revolved_pdf(tmp_path / "s.pdf", SPOOL, **kw)))
     lay = layout(res.section.part.segments, res.section.annotations)
     shown = {s.label.text for s in lay.shapes}
-    assert {"Ø16.00", "Ø30.00", "Ø50.00", "60.00"} <= shown
+    assert all(any(t.startswith(v) for t in shown) for v in ("Ø16", "Ø30", "Ø50", "60"))
     faces = res.checks["diameters"]
     assert all(any(abs(2 * a.a - d) < 1e-6 for d in faces) for a in res.section.annotations if a.kind == "diameter")
     zs = {round(p[0], 6) for s in res.section.part.segments for p in (s.start, s.end)}

@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from core.models.dimension import DimKind
+from core.models.dimension import DimKind, nominal_for_build
 from core.models.drawing import Page, TextSpan
 
 NUM = r"(\d+(?:\.\d*)?|\.\d+)"
@@ -52,6 +52,7 @@ class ParsedDim:
     thread: str | None = None
     flags: list[str] = field(default_factory=list)
     words: str = ""  # remaining text (e.g. "THICKNESS")
+    is_limit_pair: bool = False  # only the two limits are printed, no value
 
     @property
     def tol_text(self) -> str:
@@ -168,7 +169,8 @@ def parse_limit_pair(upper_text: str, lower_text: str) -> ParsedDim:
     if hi > 2 and lo < 0.5 * hi:  # two separate callouts above each other ("R0.5" over "79"), not limits
         raise NotADimension(f"{upper_text}/{lower_text}")
     kind = a.kind if a.kind != DimKind.LINEAR else b.kind
-    pd = ParsedDim(kind=kind, value=(hi + lo) / 2, upper=hi, lower=lo, multiplier=a.multiplier)
+    pd = ParsedDim(kind=kind, value=round((hi + lo) / 2, 9), upper=hi, lower=lo, multiplier=a.multiplier)
+    pd.is_limit_pair = True
     return pd
 
 
@@ -410,7 +412,7 @@ def collect_dimensions(
         if base.value is None or base.upper is not None or up < lo:
             continue
         hi_v, lo_v = base.value + up, base.value + lo
-        base.upper, base.lower, base.value = hi_v, lo_v, (hi_v + lo_v) / 2
+        base.upper, base.lower, base.value = hi_v, lo_v, nominal_for_build(base.value, hi_v, lo_v)
         if (top[1] + bot[1]).count("°") and base.kind == DimKind.LINEAR:
             base.kind = DimKind.ANGLE
         bb = (bi[0], min(bi[1], top[2][1]), max(top[2][2], bot[2][2]), max(bi[3], bot[2][3]))

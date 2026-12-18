@@ -10,7 +10,7 @@ Steps
 5. Bind dimensions to levels (Ø -> r level, linear -> pair of z levels, R -> fillets,
    N X c X 45° -> chamfers) and solve the levels by weighted least squares:
    dimensions are hard constraints, measured geometry fills what is undimensioned.
-   Each dimension is built at the middle of its tolerance band.
+   Each dimension is built at its printed value (a limit pair at the middle of its band).
 6. Rebuild the profile from the solved levels and re-apply the corner treatments.
 
 Nothing is guessed silently: every undimensioned value, MIN/MAX build choice,
@@ -29,7 +29,7 @@ from shapely.geometry import LineString, MultiLineString, Polygon
 from shapely.ops import polygonize, unary_union
 
 from core.analysis.dim_parse import DimCandidate, collect_dimensions, normalise
-from core.annotations import Placed
+from core.annotations import Placed, printed_text
 from core.models.dimension import DimKind
 from core.models.drawing import Page, TextSpan
 from core.models.recipe import ProfileSegment, RevolvedPart, ScaleReference
@@ -929,6 +929,43 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         size_txt = f"{sizes[0]:g}" if len(sizes) == 1 else f"{sizes[0]:g}–{sizes[-1]:g}"
         notes.append(f"{len(g)} {g[0].kind}(s) of {size_txt} mm have no matching callout; size measured from the drawing.")
 
+    # Lengths of tapers (a slanted side between a cylinder and a face): "1.25/0.75", "1.5 X 30°".
+    slant_shape: dict[int, SlantShape] = {i: SlantShape() for i, m in enumerate(mains) if m.orient == "slanted"}
+    tapers = {}
+    for i in slant_shape:
+        a, b = mains[i - 1], mains[(i + 1) % len(mains)]
+        if {a.orient, b.orient} == {"axial", "radial"}:
+            face, cyl = (a, b) if a.orient == "radial" else (b, a)
+            (za, ra), (zb, rb) = _corner_of(mains[i], face), _corner_of(mains[i], cyl)
+            tapers[i] = (abs(zb - za), abs(rb - ra), math.copysign(1.0, zb - za), math.copysign(1.0, rb - ra), face, cyl)
+            slant_shape[i].taper = tapers[i]
+    on_taper: dict[int, list[tuple[int, str]]] = {}
+    for k, d in enumerate(dims):
+        pd = d.parsed
+        if k in used or pd.is_basic or pd.is_reference or pd.kind not in (DimKind.LINEAR, DimKind.CHAMFER) or not pd.value:
+            continue
+        hit = []
+        for i, (dz, dr, *_) in tapers.items():
+            from_radial = math.degrees(math.atan2(dz, dr))
+            if pd.kind == DimKind.CHAMFER and min(abs(pd.angle_deg - v) for v in (from_radial, 90 - from_radial)) > 1.0:
+                continue
+            leg, err = min((("z", abs(dz - pd.value)), ("r", abs(dr - pd.value))), key=lambda q: q[1])
+            if pd.kind == DimKind.LINEAR:  # a plain length is measured along the part
+                leg, err = "z", abs(dz - pd.value)
+            if err < 0.06 and slant_shape[i].leg is None:
+                hit.append((i, leg))
+        # a bare number is only trusted when it carries limits or its count fits
+        fits = pd.multiplier > 1 and pd.multiplier == len(hit)
+        if not hit or not (fits or pd.kind == DimKind.CHAMFER or pd.upper is not None):
+            continue
+        for i, leg in hit:
+            slant_shape[i].leg = (leg, pd.value)
+            if pd.kind == DimKind.CHAMFER:
+                a0 = math.degrees(math.atan2(tapers[i][0], tapers[i][1]))
+                slant_shape[i].from_radial = min((pd.angle_deg, 90 - pd.angle_deg), key=lambda v, a0=a0: abs(v - a0))
+        on_taper[k] = hit
+        used[k] = f"{d.raw} → {len(hit)} taper(s) {pd.value:g} long"
+
     # Angles: check against the drawn slanted sides (flank angle to the radial / axial direction,
     # and the included angle of a V between two flanks).
     slants = [m for m in mains if m.orient == "slanted"]
@@ -948,6 +985,14 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         if lo - 0.05 <= angs_arr[j] <= hi + 0.05:
             used[k] = f"check: drawn angle {angs_arr[j]:.2f}° within {lo:g}–{hi:g}° → OK"
             on_slant[k] = float(angs_arr[j])
+            if abs(angs_arr[j] - pd.value) < 0.15:  # drawn at the printed angle: make it exact
+                on_slant[k] = float(pd.value)
+                for i, sh in slant_shape.items():
+                    m = mains[i]
+                    a = math.degrees(math.atan2(abs(m.p1[0] - m.p0[0]), abs(m.p1[1] - m.p0[1])))
+                    v = min((pd.value, 90 - pd.value, pd.value / 2, 90 - pd.value / 2), key=lambda v: abs(v - a))
+                    if sh.from_radial is None and abs(v - a) < 0.15:
+                        sh.from_radial = v
 
     for k, d in enumerate(dims):
         if k not in used:
@@ -963,14 +1008,18 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
             notes.append(f"{d.raw}: not used ({why}).")
 
     # ---- rebuild corners
+    z_off = z_mid if sym_pairs else 0.0
+    shapes_by_line = {id(mains[i]): sh for i, sh in slant_shape.items()}
+
+    def line_of(m: MainLine):
+        sh = shapes_by_line.get(id(m))
+        return _slant_line(m, sh, zs, rs, z_off) if sh else _line_of(m, zs, rs)
+
     def corner(a: MainLine, b: MainLine):
-        p = _line_of(a, zs, rs)
-        q = _line_of(b, zs, rs)
-        return _intersect(p, q)
+        return _intersect(line_of(a), line_of(b))
 
     pts = [corner(mains[i - 1], mains[i]) for i in range(len(mains))]  # start corner of mains[i]
     # How far did the dimensions move the sides?  Corners beyond that mean the outline was misread.
-    z_off = z_mid if sym_pairs else 0.0
     move_z = float(np.max(np.abs(zs - (zm - z_off)))) if len(zm) else 0.0
     move_r = float(np.max(np.abs(rs - rm))) if len(rm) else 0.0
     shift = math.hypot(move_z, move_r)
@@ -1041,9 +1090,12 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
     annotations: list[Placed] = []
     z_centre = 0.0 if sym_pairs else float(zs.min() + zs.max()) / 2
     for k, (j, ref) in on_level.items():
-        annotations.append(Placed("diameter", dims[k].raw, a=float(rs[j]), reference=ref))
+        annotations.append(Placed("diameter", dims[k].raw, a=float(rs[j]), reference=ref, index=k))
     for k, (i, j, ref) in on_span.items():
-        annotations.append(Placed("linear", dims[k].raw, a=float(zs[i]), b=z_centre if j == -1 else float(zs[j]), reference=ref))
+        zb = z_centre if j == -1 else float(zs[j])
+        annotations.append(
+            Placed("linear", dims[k].raw, a=float(zs[i]), b=z_centre if j == -1 else float(zs[j]), reference=ref, index=k)
+        )
     for k, group in on_corner.items():
         where = []
         for i, t in enumerate(treat_after):
@@ -1052,7 +1104,26 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
                 where.append(_t(arc[1]) if arc else _t((t_in + t_out) / 2))
         pd = dims[k].parsed
         kind = "radius" if pd.kind == DimKind.RADIUS else "chamfer"
-        annotations.append(Placed(kind, dims[k].raw, value=float(group[0].size), points=where, angle_deg=pd.angle_deg or 45.0))
+        annotations.append(
+            Placed(kind, dims[k].raw, value=float(group[0].size), points=where, angle_deg=pd.angle_deg or 45.0, index=k)
+        )
+    for k, hits in on_taper.items():
+        ends = [(trims[i][1], trims[(i + 1) % n][0]) for i, _ in hits]
+        pd = dims[k].parsed
+        if pd.kind == DimKind.CHAMFER:
+            annotations.append(
+                Placed(
+                    "chamfer",
+                    dims[k].raw,
+                    value=pd.value,
+                    points=[_t((p + q) / 2) for p, q in ends],
+                    angle_deg=pd.angle_deg,
+                    index=k,
+                )
+            )
+        else:
+            p, q = ends[0]
+            annotations.append(Placed("linear", dims[k].raw, a=float(p[0]), b=float(q[0]), index=k))
     for k, ang in on_slant.items():
         where = []
         for i, m in enumerate(mains):
@@ -1062,7 +1133,10 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
             a = math.degrees(math.atan2(abs(q[0] - p[0]), abs(q[1] - p[1])))
             if min(abs(ang - v) for v in (a, 90 - a, 2 * a, 180 - 2 * a)) < 0.1:
                 where.append(_t((p + q) / 2))
-        annotations.append(Placed("angle", dims[k].raw, value=ang, points=where, reference=True))
+        annotations.append(Placed("angle", dims[k].raw, value=ang, points=where, reference=True, index=k))
+    for a in annotations:
+        pd = dims[a.index].parsed
+        a.text = printed_text(a.raw, a.kind, pd.value, pd.is_limit_pair, pd.angle_deg)
 
     part = RevolvedPart(
         segments=segs_out,
@@ -1082,6 +1156,44 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         intended_shift=shift + corner_shift,
         annotations=annotations,
     )
+
+
+@dataclass
+class SlantShape:
+    """What the drawing says about one slanted side."""
+
+    from_radial: float | None = None  # exact angle to the radial direction, degrees
+    leg: tuple[str, float] | None = None  # ("z" | "r", length) of a taper
+    taper: tuple | None = None  # (dz, dr, sign z, sign r, face, cylinder) when it joins a face and a cylinder
+
+
+def _corner_of(slant: MainLine, level: MainLine):
+    """The drawn corner between a slanted side and a neighbouring straight one."""
+    p0, p1 = np.array(slant.p0), np.array(slant.p1)
+    u = p1 - p0
+    q = np.array(level.p0)
+    axis = 1 if level.orient == "axial" else 0
+    return p0 + u * (q[axis] - p0[axis]) / u[axis]
+
+
+def _slant_line(m: MainLine, sh: SlantShape, zs, rs, z_off: float):
+    """Line of a slanted side.  A taper moves with the face and the cylinder it joins, so its length
+    and angle stay as drawn / dimensioned; other flanks (grooves) stay where they are drawn."""
+    p0, p1 = np.array(m.p0, float), np.array(m.p1, float)
+    u = p1 - p0
+    if sh.from_radial is not None:
+        a = math.radians(sh.from_radial)
+        u = np.array([math.copysign(math.sin(a), u[0]), math.copysign(math.cos(a), u[1])])
+    u = u / np.linalg.norm(u)
+    if sh.taper is None:
+        return (p0 + p1) / 2 - np.array([z_off, 0.0]), u
+    dz, dr, sz, sr, face, cyl = sh.taper
+    slope = abs(u[0] / u[1])  # dz per dr
+    if sh.leg is not None and sh.leg[0] == "r":
+        dz = sh.leg[1] * slope
+    elif sh.leg is not None:
+        dz = sh.leg[1]
+    return np.array([zs[face.level] + sz * dz, rs[cyl.level]]), u
 
 
 def _t(p) -> tuple[float, float]:

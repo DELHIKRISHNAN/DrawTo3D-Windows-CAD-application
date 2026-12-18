@@ -2,7 +2,7 @@ import math
 
 import pytest
 
-from core.annotations import Placed, fmt, layout, text_width
+from core.annotations import Placed, fmt, layout, printed_text, text_width
 from core.models.recipe import ProfileSegment
 
 BOX = [(-10, 20), (10, 20), (10, 30), (-10, 30)]
@@ -50,3 +50,22 @@ def test_leader_ends_on_the_feature():
     assert s["R1.50"].arrows[0][0] == (-10, 30)
     assert math.hypot(*s["R1.50"].arrows[0][1]) == pytest.approx(1)
     assert "40.00°" in s
+
+
+@pytest.mark.parametrize(
+    "raw,kind,value,pair,shown",
+    [
+        ("54.98/54.96", "diameter", 54.97, True, "Ø54.97 (54.98/54.96)"),
+        ("54,98/54,96", "diameter", 54.97, True, "Ø54,97 (54,98/54,96)"),
+        ("60.5/60.0", "diameter", 60.25, True, "Ø60.25 (60.5/60.0)"),
+        ("2X R 0.50/0.20", "radius", 0.35, True, "2X R0.35 (0.50/0.20)"),
+        ("41.0°/39.0°", "angle", 40.0, True, "40.0° (41.0/39.0)"),
+        ("1.00/0.75 X 45°", "chamfer", 0.875, True, "0.875 × 45° (1.00/0.75)"),
+        ("24.44 0/-0.5", "linear", 24.44, False, "24.44 0/-0.5"),
+        ("85 ±0,3", "diameter", 85.0, False, "Ø85 ±0,3"),
+        ("32,5 \x01#0,1", "linear", 32.5, False, "32,5 ±0,1"),
+        ("(10.5)", "linear", 10.5, False, "(10.5)"),
+    ],
+)
+def test_labels_repeat_the_sheet_digit_for_digit(raw, kind, value, pair, shown):
+    assert printed_text(raw, kind, value, pair, 45.0) == shown

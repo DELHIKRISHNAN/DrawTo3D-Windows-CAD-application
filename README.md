@@ -3,11 +3,12 @@
 Windows desktop app that converts 2D engineering drawings (vector PDF, DXF) into
 dimensionally correct 3D B-rep models and exports them as **STEP** (plus STL and a JSON report).
 
-The drawing's **dimensions** decide the model, not the drawn lines. Stacked limit dimensions
-are built at the middle of their tolerance band, and anything the drawing does not state is
+The drawing's **dimensions** decide the model, not the drawn lines. A printed value is built
+exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet prints only two limits
+(`54.98/54.96`) the middle, 54.97, is built. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.4.0):**
+**Status (v0.4.1):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -90,12 +91,13 @@ revolved-part drawings from known profiles and converts each back to exactly tha
 
 **Dimensions on the model.** The 3D Model tab draws the dimensions on the part like a CAD
 sketch: widths above, diameters to the right, radii, chamfers and angles to the left, the
-profile in blue. The values are those of the built model; grey ones were only used as a
-cross-check. *3D view* and *Side view* turn the part, *Dimensions* hides them.
+profile in blue. The labels repeat the text of the sheet digit for digit; where it prints only two
+limits the built value comes first, `Ø54.97 (54.98/54.96)`. Grey ones were only used as a cross-check. *3D view* and *Side view* turn the part, *Dimensions* hides them.
 
 **Check against the drawing.** Every conversion is checked, and the result is shown in the
 result dialog, the **Check** tab and the JSON report: the model is cut through its axis and
-compared with the drawn section (0.1 mm), the dimensions it used are re-measured on the solid,
+compared with the drawn section (0.1 mm), the dimensions it used are re-measured on the solid at the place they point to (printed value
+to 0.001 mm; inside the limits but off the printed value is reported),
 and its weight is compared with the one on the sheet (3 %). The verdict is *passed*,
 *passed, please check* (for example when a callout differs from what is drawn) or *failed*.
 Dimensions that could not be tied to a feature are listed as *not checked*, never as passed.

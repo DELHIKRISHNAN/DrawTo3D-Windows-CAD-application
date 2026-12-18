@@ -95,14 +95,16 @@ def compare(
     pts2, _ = trimesh.sample.sample_surface(ref_mesh, samples // 2, seed=int(rng.integers(1 << 31)))
     _, d2, _ = trimesh.proximity.closest_point(gen_mesh, pts2)
     d = np.concatenate([d1, d2])
-    bg, br = moved.BoundingBox(), reference.BoundingBox()
+    from core.validate.remeasure import extents
+
+    (gx0, gy0, gz0, gx1, gy1, gz1), (rx0, ry0, rz0, rx1, ry1, rz1) = extents(moved), extents(reference)
     vg, vr = generated.Volume(), reference.Volume()
     return Comparison(
         volume_generated=vg,
         volume_reference=vr,
         volume_diff_pct=100 * (vg - vr) / vr,
-        bbox_generated=(bg.xlen, bg.ylen, bg.zlen),
-        bbox_reference=(br.xlen, br.ylen, br.zlen),
+        bbox_generated=(gx1 - gx0, gy1 - gy0, gz1 - gz0),
+        bbox_reference=(rx1 - rx0, ry1 - ry0, rz1 - rz0),
         max_deviation=float(d.max()),
         mean_deviation=float(d.mean()),
         p95_deviation=float(np.percentile(d, 95)),

@@ -58,7 +58,7 @@ def test_check_view_shows_pass_fail_and_clears(pdf):
     res.solid = revolved_truth(WRONG)
     view.set_result(drawing_check.verify(res))
     assert view.banner.text().startswith("FAILED")
-    assert view.table.item(0, 4).text() == "Wrong"  # problems come first
+    assert view.table.item(0, 5).text() == "Wrong"  # problems come first
     assert not view.grab().isNull()
     view.clear()
     assert view.table.rowCount() == 0 and "Not converted" in view.banner.text()

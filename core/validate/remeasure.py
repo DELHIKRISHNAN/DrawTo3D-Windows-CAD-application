@@ -10,7 +10,9 @@ from dataclasses import dataclass
 
 import cadquery as cq
 import numpy as np
+from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepBndLib import BRepBndLib
 from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Torus
 
 DENSITY_G_CM3 = {
@@ -26,6 +28,14 @@ DENSITY_G_CM3 = {
     "pom": 1.41,
     "abs": 1.05,
 }
+
+
+def extents(shape: cq.Shape) -> tuple[float, float, float, float, float, float]:
+    """Exact (xmin, ymin, zmin, xmax, ymax, zmax).  ``Shape.BoundingBox`` includes the display mesh and
+    its tolerance once the shape has been drawn, which is off in the second decimal."""
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+    return box.Get()
 
 
 @dataclass

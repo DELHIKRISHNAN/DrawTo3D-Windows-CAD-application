@@ -8,6 +8,7 @@ its left with a leader.  Pure geometry: no Qt, no VTK.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 Pt = tuple[float, float]
@@ -25,6 +26,8 @@ class Placed:
     points: list[Pt] = field(default_factory=list)  # radius / chamfer / angle: places on the profile
     angle_deg: float = 45.0  # chamfer
     reference: bool = False  # only checked, did not drive the model (shown grey)
+    index: int = -1  # position in the drawing's dimension list
+    text: str = ""  # shown on the model; empty = the model's own value
 
 
 @dataclass
@@ -54,6 +57,28 @@ class Layout:
 def fmt(v: float) -> str:
     """Two decimals like a CAD sketch; a third only when the value needs it (39.965)."""
     return f"{v:.2f}" if abs(v - round(v, 2)) < 5e-4 else f"{v:.3f}"
+
+
+def printed_text(raw: str, kind: str, value: float, limit_pair: bool, angle_deg: float | None = None) -> str:
+    """The dimension as the sheet prints it, digit for digit.  Where the sheet prints only two
+    limits, the value that was built comes first: "Ø54.97 (54.98/54.96)"."""
+    raw = re.sub(r"[\x00-\x08]", "", raw.replace("\x01#", "±"))  # symbol-font codes
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not limit_pair:
+        return raw if kind != "diameter" or re.search(r"[Ø⌀øΦφ]|\bDIA", raw) else f"Ø{raw}"
+    nums = re.search(r"(\d*[.,]?\d+)\D*?/\D*?(\d*[.,]?\d+)", raw)
+    if not nums:
+        return raw
+    nd = max(len(re.split(r"[.,]", n)[1]) if re.search(r"[.,]", n) else 0 for n in nums.groups())
+    while nd < 6 and abs(value - round(value, nd)) > 1e-7:
+        nd += 1
+    v = f"{value:.{nd}f}"
+    if "," in nums.group(1):
+        v = v.replace(".", ",")
+    count = re.match(r"\d+\s*[xX]\s", raw)
+    sign = {"diameter": "Ø", "radius": "R"}.get(kind, "")
+    tail = {"angle": "°", "chamfer": f" × {angle_deg or 45:g}°"}.get(kind, "")
+    return f"{count.group(0) if count else ''}{sign}{v}{tail} ({nums.group(1)}/{nums.group(2)})"
 
 
 def text_width(text: str, h: float) -> float:
@@ -101,7 +126,7 @@ def layout(segments, placed: list[Placed]) -> Layout:
         if b - a < 1e-6 or key in seen:
             continue
         seen.add(key)
-        text = fmt(b - a)
+        text = p.text or fmt(b - a)
         w = text_width(text, h)
         inside = b - a >= max(2.6 * arrow, 1.1 * w)
         mid = (a + b) / 2
@@ -130,7 +155,7 @@ def layout(segments, placed: list[Placed]) -> Layout:
             continue
         seen.add(round(p.a, 3))
         r = p.a
-        text = "Ø" + fmt(2 * r)
+        text = p.text or "Ø" + fmt(2 * r)
         x = z1 + 3.2 * h + 2.4 * h * col
         col += 1
         zr = right_at(r) + gap
@@ -150,9 +175,12 @@ def layout(segments, placed: list[Placed]) -> Layout:
         if p.kind not in ("radius", "chamfer", "angle") or not p.points:
             continue
         tip = min(p.points, key=lambda q: (round(q[0], 3), -q[1]))  # the leftmost place: shortest leader
-        text = {"radius": f"R{fmt(p.value)}", "chamfer": f"{fmt(p.value)} × {p.angle_deg:g}°", "angle": f"{fmt(p.value)}°"}[
-            p.kind
-        ]
+        text = (
+            p.text
+            or {"radius": f"R{fmt(p.value)}", "chamfer": f"{fmt(p.value)} × {p.angle_deg:g}°", "angle": f"{fmt(p.value)}°"}[
+                p.kind
+            ]
+        )
         if (text, tip) not in seen:
             seen.add((text, tip))
             notes.append((tip, text, p))

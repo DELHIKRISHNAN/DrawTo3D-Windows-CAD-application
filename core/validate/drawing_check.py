@@ -5,25 +5,30 @@ Checks, each reported separately:
 1. Solid:     one valid, closed solid.
 2. Profile:   the model is sliced through its axis and the cut outline is compared point by
               point with the section outline drawn on the sheet (both directions).  The only
-              allowed differences are those the dimensions demand (mid-tolerance building,
+              allowed differences are those the dimensions demand (limit pairs built at their middle,
               radius/chamfer callouts that differ from the drawn size).
 3. Dimensions: every dimension on the drawing is re-measured on the model: Ø on cylinders,
               lengths between planes, radii on fillets, chamfer legs, angles on cones.
-              PASS = the dimension was tied to a feature and a feature of that kind measures inside
-              the limits; FAIL = it was tied to one but none does; UNVERIFIED = the converter
-              tied it to nothing (inspection-only dimensions such as gauge balls end here).
+              Ø and lengths are measured at the very place the dimension points to.
+              PASS = the model has the printed value (to 0.001 mm; a limit pair: its middle);
+              CHECK = inside the limits but not the printed value; FAIL = outside the limits;
+              UNVERIFIED = tied to nothing (inspection points that are not edges of the part).
+              A Ø over gauge balls is computed from the grooves of the model.
 4. Mass:      model mass (material density) against a mass/weight stated on the drawing.
 """
 
 from __future__ import annotations
 
 import math
+import re
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from core.models.dimension import DimKind
 
+VALUE_TOL = 0.001  # mm: the printed value must be in the model to the third decimal
+ANGLE_TOL = 0.005  # degrees
 PROFILE_TOL_MM = 0.10  # spec acceptance: max deviation 0.1 mm
 MASS_TOL_PCT = 3.0
 
@@ -54,7 +59,9 @@ def reasons(v: dict) -> list[str]:
         }[p["status"]]
         out.append(f"Outline: largest difference from the drawn section {p['max_mm']:.3f} mm{why}.")
     n = v["dimension_summary"]
-    text = f"Dimensions: {n['PASS']} measured inside their limits, {n['FAIL']} outside"
+    text = f"Dimensions: {n['PASS']} are in the model exactly as printed, {n['FAIL']} outside their limits"
+    if n.get("CHECK"):
+        text += f", {n['CHECK']} inside their limits but not at the printed value"
     if n["UNVERIFIED"]:
         text += f", {n['UNVERIFIED']} not checked (not tied to a feature of the model)"
     out.append(text + ".")
@@ -171,8 +178,50 @@ def _model_features(solid):
     }
 
 
-def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1) -> list[dict]:
+def _measure_at(a, feats, zs) -> float | None:
+    """Measure the model at the place an annotated Ø or length points to."""
+
+    def nearest(values, v):
+        near = min(values, key=lambda x: abs(x - v), default=None)
+        return near if near is not None and abs(near - v) < 0.002 else None
+
+    if a.kind == "diameter":
+        return nearest(feats[DimKind.DIAMETER], 2 * a.a)
+    ends = [nearest(zs, a.a), nearest(zs, a.b)]
+    return None if None in ends else abs(ends[1] - ends[0])
+
+
+def over_balls(segments, ball: float) -> float | None:
+    """Ø over gauge balls lying in the V grooves of the profile (the largest, None without grooves)."""
+    flanks = [s for s in segments if s.kind == "line" and s.face == "cone" and s.note != "chamfer"]
+    found = []
+    for s, t in zip(flanks, flanks[1:] + flanks[:1], strict=True):
+        (z1, r1), (z2, r2), (z3, r3), (z4, r4) = s.start, s.end, t.start, t.end
+        if not (r2 < r1 and r3 < r4 and abs(r2 - r3) < 0.05 and abs(z3 - z2) < 2 * ball):
+            continue  # not down one flank and up the next
+        m1, m2 = (z2 - z1) / (r2 - r1), (z4 - z3) / (r4 - r3)  # dz per dr
+        half = abs(math.atan(m1) - math.atan(m2)) / 2
+        if half < math.radians(5) or abs(m1 - m2) < 1e-9 or abs(m1 + m2) > 0.02:
+            continue
+        apex = (z3 - z2 + m1 * r2 - m2 * r3) / (m1 - m2)
+        found.append(2 * (apex + ball / 2 / math.sin(half) + ball / 2))
+    return max(found) if found else None
+
+
+def _face_ends(solid) -> list[float]:
+    from core.validate.remeasure import measure_faces
+
+    return sorted({round(v, 5) for f in measure_faces(solid) for v in (f.z_min, f.z_max, f.z) if v is not None})
+
+
+def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=None) -> list[dict]:
     feats = _model_features(solid)
+    placed = {a.index: a for a in getattr(section, "annotations", []) if a.index >= 0}
+    ends = {z for s in section.part.segments for z in (s.start[0], s.end[0])} if section else set()
+    z_centre = (min(ends) + max(ends)) / 2 if ends else 0.0
+    faces_z = _face_ends(solid)
+    balls = [d.parsed.value for d in dims if re.search(r"G[AU]+GE\s+BALL", d.raw, re.I) and d.parsed.value]
+    over = over_balls(section.part.segments, balls[0]) if section and balls else None
     rows = []
     for k, d in enumerate(dims):
         pd = d.parsed
@@ -190,19 +239,34 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1) -> list[
             lo, hi, how = pd.value - g, pd.value + g, f"±{g:g} (no tolerance on the callout)"
         row = {"text": d.raw, "kind": pd.kind.value, "lower": lo, "upper": hi, "basis": how, "drove": used.get(k, "")}
         linked = row["drove"] not in ("", "not used")
-        if not linked:
+        a = placed.get(k)
+        goal, tol = pd.value, ANGLE_TOL if pd.kind == DimKind.ANGLE else VALUE_TOL
+        if not linked and over is not None and pd.kind == DimKind.DIAMETER and pd.upper is not None and lo <= over <= hi:
+            row.update(drove=f"check: Ø over gauge balls {balls[0]:g}", measured=round(over, 4))
+            row["status"] = "PASS" if abs(over - goal) <= 0.01 else "CHECK"  # rests on undimensioned groove geometry
+        elif not linked:
             # A model length that happens to equal the number proves nothing: do not call it verified.
             row.update(status="UNVERIFIED", measured=None, why="not tied to a feature of the model")
         elif not len(vals):
             row.update(status="UNVERIFIED", measured=None, why="no model feature of this kind")
+        elif a is not None and a.kind in ("diameter", "linear"):
+            m = _measure_at(a, feats, faces_z + [z_centre])
+            if m is None:
+                row.update(status="FAIL", measured=None, why="the model has no edge where this dimension points")
+            else:
+                inside = lo - 1e-6 <= m <= hi + 1e-6
+                row.update(status="FAIL" if not inside else "PASS" if abs(m - goal) <= tol else "CHECK", measured=round(m, 4))
         else:
             inside = vals[(vals >= lo - 1e-6) & (vals <= hi + 1e-6)]
             near = float(vals[np.argmin(np.abs(vals - pd.value))])
             if len(inside):
                 m = float(inside[np.argmin(np.abs(inside - pd.value))])
-                row.update(status="PASS", measured=round(m, 4))
+                row.update(status="PASS" if abs(m - goal) <= tol else "CHECK", measured=round(m, 4))
             else:
                 row.update(status="FAIL", measured=round(near, 4), why="nearest model feature is outside the limits")
+        row["printed"], row["target"] = pd.is_limit_pair is False, round(goal, 6)
+        if row["status"] == "CHECK":
+            row["why"] = f"drawing {goal:.10g}, model {row['measured']:.10g}"
         if pd.is_reference:
             row["basis"] += ", reference"
         if pd.is_basic:
@@ -233,9 +297,9 @@ def verify(res, page=None) -> dict:
     }
     sec = res.section
     out["profile"] = profile_deviation(getattr(sec, "drawn_profile", None), solid, getattr(sec, "intended_shift", 0.0))
-    dims = check_dimensions(sec.dims if sec else [], sec.used if sec else {}, solid)
+    dims = check_dimensions(sec.dims if sec else [], sec.used if sec else {}, solid, section=sec)
     out["dimensions"] = dims
-    n = {s: sum(1 for r in dims if r["status"] == s) for s in ("PASS", "FAIL", "UNVERIFIED")}
+    n = {s: sum(1 for r in dims if r["status"] == s) for s in ("PASS", "CHECK", "FAIL", "UNVERIFIED")}
     out["dimension_summary"] = n
     mass_model = res.checks.get("mass_kg")
     stated = stated_mass_kg(page) if page is not None else res.checks.get("title_block_mass_kg")
@@ -253,7 +317,7 @@ def verify(res, page=None) -> dict:
     checks = [out["profile"]["status"]]
     if stated is not None:  # a sheet that states no weight is not a doubt about the model
         checks.append(out["mass"]["status"])
-    if not n["PASS"]:
+    if not n["PASS"] or n["CHECK"]:
         checks.append("CHECK")
     out["verdict"] = "FAIL" if fails else ("PASS" if all(c == "PASS" for c in checks) else "PASS WITH CHECKS")
     return out

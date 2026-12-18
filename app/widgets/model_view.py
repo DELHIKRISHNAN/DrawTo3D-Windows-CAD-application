@@ -160,7 +160,7 @@ class ModelView(QWidget):
     def set_model(self, solid, dimension_use: list[dict] | None = None, title: str = "", section=None) -> None:
         from core.export.preview import align_to_z
         from core.validate.face_info import describe_faces
-        from core.validate.remeasure import find_axis
+        from core.validate.remeasure import extents, find_axis
 
         self.solid = align_to_z(solid)  # display frame: axis = Z (values are unchanged)
         self.dimension_use = dimension_use or []
@@ -173,7 +173,7 @@ class ModelView(QWidget):
             self._layout = layout(section.part.segments, section.annotations)
             # the model may sit at another height than the profile it was made from
             lowest = min(p[0] for line in self._layout.profile for p in line)
-            self._z_shift = self.solid.BoundingBox().zmin - lowest
+            self._z_shift = extents(self.solid)[2] - lowest
             if abs(self._z_shift) < 1e-3:
                 self._z_shift = 0.0
         self._cut_solid = None
@@ -399,13 +399,15 @@ class ModelView(QWidget):
     def _summary_html(self) -> str:
         if self.solid is None:
             return ""
-        bb = self.solid.BoundingBox()
+        from core.validate.remeasure import extents
+
+        x0, y0, z0, x1, y1, z1 = extents(self.solid)
         n = {}
         for fi in self._infos_full:
             n[fi.kind] = n.get(fi.kind, 0) + 1
         rows = [
             ("Volume", f"{self.solid.Volume():.3f} mm³"),
-            ("Bounding box", f"{bb.xlen:.3f} × {bb.ylen:.3f} × {bb.zlen:.3f} mm"),
+            ("Bounding box", f"{x1 - x0:.3f} × {y1 - y0:.3f} × {z1 - z0:.3f} mm"),
             ("Faces", ", ".join(f"{v} {k}" for k, v in sorted(n.items()))),
             ("Valid B-rep", "yes" if self.solid.isValid() else "NO"),
         ]

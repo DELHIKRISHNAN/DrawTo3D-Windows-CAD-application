@@ -1,4 +1,4 @@
-"""Dimension model and the mid-tolerance-band rule (spec section 3.1).
+"""Dimension model and the rule for the value a dimension is built at.
 
 Parsing of dimension text is M2; this module only fixes the data shape and the
 single function that decides which value a builder uses.
@@ -23,12 +23,13 @@ class DimKind(str, Enum):
 
 
 def nominal_for_build(base: float, upper: float | None, lower: float | None) -> float:
-    """Return the value to build at: the middle of the tolerance band.
+    """Return the value to build at: the printed value whenever the sheet prints one.
 
-    ``upper``/``lower`` are absolute limits (not deviations). If either is missing,
-    the base value is used.
+    ``upper``/``lower`` are absolute limits (not deviations).  "24.44 0/-0.5" is built at 24.44, as
+    written and drawn.  Only when the printed value is itself outside the limits ("25 +0.3/+0.1") is
+    the middle of the band used.  Limit pairs (54.98/54.96) print no value: their middle is the base.
     """
-    if upper is None or lower is None:
+    if upper is None or lower is None or lower - 1e-9 <= base <= upper + 1e-9:
         return base
     return (upper + lower) / 2.0
 

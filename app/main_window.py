@@ -40,7 +40,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
 DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for", "Check"]
@@ -369,9 +369,10 @@ class MainWindow(QMainWindow):
             item = self.dim_table.item(r, 0)
             if item and results.get(item.text()):
                 d = results[item.text()].pop(0)
-                cell = QTableWidgetItem(STATUS_TEXT[d["status"]])
+                shown = "" if d["measured"] is None else f" ({d['measured']:.10g})"
+                cell = QTableWidgetItem(STATUS_TEXT[d["status"]] + shown)
                 cell.setForeground(STATUS_COLOR[d["status"]])
-                cell.setToolTip(d.get("why") or (f"Model: {d['measured']:g}" if d["measured"] is not None else ""))
+                cell.setToolTip(d.get("why") or (f"Model: {d['measured']:.10g}" if d["measured"] is not None else ""))
                 self.dim_table.setItem(r, col, cell)
         self._populate_tree()
 
@@ -523,7 +524,7 @@ class MainWindow(QMainWindow):
                     d.raw,
                     pd.kind.value + (f" ×{pd.multiplier}" if pd.multiplier > 1 else ""),
                     pd.tol_text,
-                    f"{pd.value:g}",
+                    f"{pd.value:.10g}",
                     f"{d.confidence:.2f}",
                     ", ".join(tags),
                     "",
