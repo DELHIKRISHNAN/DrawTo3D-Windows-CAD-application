@@ -5,10 +5,10 @@ dimensionally correct 3D B-rep models and exports them as **STEP** (plus STL and
 
 The drawing's **dimensions** decide the model, not the drawn lines. A printed value is built
 exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet prints only two limits
-(`54.98/54.96`) the middle, 54.97, is built. Anything the drawing does not state is
+(`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.4.1):**
+**Status (v0.5.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -26,7 +26,24 @@ are shown in orange.
 
 ![Parsed dimensions of a section drawing](docs/app_dimensions_light.png)
 
-**2. Convert to STEP** (File → Convert to STEP…, or Ctrl+E). The STEP and report are written.
+**2. Choose the open sizes** (File → Convert to STEP…, or Ctrl+E). A tolerance allows a range, so
+the app lists those sizes with a suggestion taken from the sheet: the printed value, the middle of
+two limits, or the stated MIN / MAX. Accept it, pick another, or type your own.
+
+- A size outside the printed limits is refused.
+- Widths that have to add up (5.74 + 21.00 + 5.74 = 32.48) follow each other: your size stays exact,
+  another moves inside its own limits (marked blue), and sizes that cannot fit together are refused.
+- Sizes the sheet leaves unclear (MIN / MAX, or a callout that differs from the drawn size) come
+  first and must be confirmed.
+- Your sizes are used by the check, written to the report, and offered again next time.
+- The app cannot know your fit or process; the suggestion is only what the drawing supports.
+- Angles are not asked: they are built as printed, or at the middle of their limits.
+
+![Choosing the sizes a tolerance leaves open](docs/app_values.png)
+
+On the command line: `--list-values`, then `--set "54.98/54.96=54.98"`.
+
+**The result.** The STEP and report are written.
 The **Used for** column shows which feature each dimension drove, and the part is re-measured
 from the solid it built.
 
@@ -211,4 +228,6 @@ calls.
 - Basic dimensions to construction points (not profile corners) are cross-checks only.
 - General-tolerance values that are drawn as graphics rather than text are flagged, not read.
 - Scanned/raster drawings (OCR) and AI-assist are not implemented yet.
-- The packaged exe (`packaging/drawto3d.spec`) has not been rebuilt with CadQuery yet.
+- The Windows setup file is not code-signed, so Windows shows an "unknown publisher" warning.
+  Build it with `python -m PyInstaller -y --distpath dist --workpath build packaging/drawto3d.spec`,
+  then `python packaging/make_setup.py` (writes the zip and one `DrawTo3D-<version>-Setup.exe` to `dist`).

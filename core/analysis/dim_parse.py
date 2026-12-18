@@ -53,6 +53,13 @@ class ParsedDim:
     flags: list[str] = field(default_factory=list)
     words: str = ""  # remaining text (e.g. "THICKNESS")
     is_limit_pair: bool = False  # only the two limits are printed, no value
+    chosen: float | None = None  # the user's value within the limits
+    adjusted: float | None = None  # moved inside its limits so that the widths add up
+
+    @property
+    def build(self) -> float | None:
+        """The size the model gets.  ``value`` stays the sheet's own and finds the matching feature."""
+        return next((v for v in (self.chosen, self.adjusted) if v is not None), self.value)
 
     @property
     def tol_text(self) -> str:

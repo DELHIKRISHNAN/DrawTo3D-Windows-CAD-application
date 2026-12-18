@@ -10,7 +10,8 @@ Checks, each reported separately:
 3. Dimensions: every dimension on the drawing is re-measured on the model: Ø on cylinders,
               lengths between planes, radii on fillets, chamfer legs, angles on cones.
               Ø and lengths are measured at the very place the dimension points to.
-              PASS = the model has the printed value (to 0.001 mm; a limit pair: its middle);
+              PASS = the model has the printed value, or the one the user chose (to 0.001 mm; a
+              limit pair: its middle);
               CHECK = inside the limits but not the printed value; FAIL = outside the limits;
               UNVERIFIED = tied to nothing (inspection points that are not edges of the part).
               A Ø over gauge balls is computed from the grooves of the model.
@@ -59,9 +60,9 @@ def reasons(v: dict) -> list[str]:
         }[p["status"]]
         out.append(f"Outline: largest difference from the drawn section {p['max_mm']:.3f} mm{why}.")
     n = v["dimension_summary"]
-    text = f"Dimensions: {n['PASS']} are in the model exactly as printed, {n['FAIL']} outside their limits"
+    text = f"Dimensions: {n['PASS']} are in the model exactly as printed or chosen, {n['FAIL']} outside their limits"
     if n.get("CHECK"):
-        text += f", {n['CHECK']} inside their limits but not at the printed value"
+        text += f", {n['CHECK']} inside their limits but not at the intended value"
     if n["UNVERIFIED"]:
         text += f", {n['UNVERIFIED']} not checked (not tied to a feature of the model)"
     out.append(text + ".")
@@ -236,11 +237,11 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=
             lo, hi, how = -math.inf, pd.value, "MAX"
         else:
             g = 1.0 if pd.kind == DimKind.ANGLE else general_tol
-            lo, hi, how = pd.value - g, pd.value + g, f"±{g:g} (no tolerance on the callout)"
+            lo, hi, how = pd.build - g, pd.build + g, f"±{g:g} (no tolerance on the callout)"
         row = {"text": d.raw, "kind": pd.kind.value, "lower": lo, "upper": hi, "basis": how, "drove": used.get(k, "")}
         linked = row["drove"] not in ("", "not used")
         a = placed.get(k)
-        goal, tol = pd.value, ANGLE_TOL if pd.kind == DimKind.ANGLE else VALUE_TOL
+        goal, tol = pd.build, ANGLE_TOL if pd.kind == DimKind.ANGLE else VALUE_TOL
         if not linked and over is not None and pd.kind == DimKind.DIAMETER and pd.upper is not None and lo <= over <= hi:
             row.update(drove=f"check: Ø over gauge balls {balls[0]:g}", measured=round(over, 4))
             row["status"] = "PASS" if abs(over - goal) <= 0.01 else "CHECK"  # rests on undimensioned groove geometry
@@ -258,13 +259,16 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=
                 row.update(status="FAIL" if not inside else "PASS" if abs(m - goal) <= tol else "CHECK", measured=round(m, 4))
         else:
             inside = vals[(vals >= lo - 1e-6) & (vals <= hi + 1e-6)]
-            near = float(vals[np.argmin(np.abs(vals - pd.value))])
+            near = float(vals[np.argmin(np.abs(vals - goal))])
             if len(inside):
-                m = float(inside[np.argmin(np.abs(inside - pd.value))])
+                m = float(inside[np.argmin(np.abs(inside - goal))])
                 row.update(status="PASS" if abs(m - goal) <= tol else "CHECK", measured=round(m, 4))
             else:
                 row.update(status="FAIL", measured=round(near, 4), why="nearest model feature is outside the limits")
         row["printed"], row["target"] = pd.is_limit_pair is False, round(goal, 6)
+        row["confirmed_by_user"] = pd.chosen is not None
+        if row["status"] == "FAIL" and row["measured"] is not None and (pd.is_reference or (a is not None and a.reference)):
+            row["status"] = "CHECK"  # a cross-check carries no limits of its own: it follows the other sizes
         if row["status"] == "CHECK":
             row["why"] = f"drawing {goal:.10g}, model {row['measured']:.10g}"
         if pd.is_reference:

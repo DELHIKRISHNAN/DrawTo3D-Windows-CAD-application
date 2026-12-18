@@ -69,6 +69,16 @@ def main() -> None:
     w = _window(app, "light", sec)
     w.grab().save(str(out / "app_dimensions_light.png"))
 
+    # 1b. The table of sizes the tolerances leave open
+    from app.widgets.values_dialog import ValuesDialog
+    from core.choices import propose
+
+    dlg = ValuesDialog(propose(w.document), None, w)
+    dlg.show()
+    app.processEvents()
+    dlg.grab().save(str(out / "app_values.png"))
+    dlg.close()
+
     # 2. Convert to STEP: the result dialog over the window
     shown: list[tuple[str, str]] = []
     QMessageBox.information = staticmethod(lambda parent, title, text, *a, **k: shown.append((title, text)))

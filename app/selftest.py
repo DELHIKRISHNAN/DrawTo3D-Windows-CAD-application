@@ -20,6 +20,15 @@ def sample_drawing() -> Path:
     raise FileNotFoundError("sample_flanged_bush.pdf is missing from this copy")
 
 
+def _linked_widths_work() -> bool:
+    """10 + 20 = 30: with 10 changed to 10.1 and 30 kept, the middle size must become 19.9."""
+    from core.chain import Chain
+
+    chain = Chain(3, [({0: -1, 1: 1}, 0), ({1: -1, 2: 1}, 0), ({0: -1, 2: 1}, 0), ({0: 1}, 0)], {0: 0, 1: 1, 2: 2})
+    got = chain.fit({0: 10.0, 1: 20.0, 2: 30.0}, {0: (9, 11), 1: (19, 21), 2: (29, 31)}, {0: 10.1, 2: 30.0})
+    return abs(got[1] - 19.9) < 1e-6
+
+
 def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     from PySide6.QtWidgets import QMessageBox
 
@@ -31,7 +40,19 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     try:
         src = Path(drawing) if drawing else sample_drawing()
         win.open_file(str(src), blocking=True)
-        win.convert_file(str(src), str(out / "selftest.step"), blocking=True)
+        from app.widgets.values_dialog import ValuesDialog
+        from core.choices import propose
+
+        dlg = ValuesDialog(propose(win.document), None, win)  # the table of open sizes, with its suggestions
+        dlg.show()
+        app.processEvents()
+        dlg.grab().save(str(out / "selftest_values.png"))
+        values = dlg.values()
+        dlg.close()
+        result["sizes_offered"] = len(values)
+        result["linked_widths"] = _linked_widths_work()
+        win._remember_values = lambda res: None  # a test must not leave answers behind
+        win.convert_file(str(src), str(out / "selftest.step"), blocking=True, values=values)
         app.processEvents()
         res, view = win.last_conversion, win.model_view
         result.update(
@@ -45,7 +66,7 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
         if view.plotter is not None:
             view.plotter.screenshot(str(out / "selftest_3d.png"))
         win.grab().save(str(out / "selftest_window.png"))
-        result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"]
+        result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"] and result["linked_widths"]
     except Exception:  # noqa: BLE001 - the report must be written whatever happens
         result["error"] = traceback.format_exc()
     (out / "selftest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

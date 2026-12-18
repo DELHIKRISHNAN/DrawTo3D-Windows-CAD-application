@@ -30,6 +30,8 @@ from shapely.ops import polygonize, unary_union
 
 from core.analysis.dim_parse import DimCandidate, collect_dimensions, normalise
 from core.annotations import Placed, printed_text
+from core.chain import Chain
+from core.choices import apply_values, fit_chain
 from core.models.dimension import DimKind
 from core.models.drawing import Page, TextSpan
 from core.models.recipe import ProfileSegment, RevolvedPart, ScaleReference
@@ -70,6 +72,8 @@ class SectionResult:
     view_bbox: tuple[float, float, float, float] = (0, 0, 0, 0)
     scale: float = 1.0
     drawn_profile: object = None  # shapely Polygon of the section as drawn (model mm, z/r), before solving
+    chain: Chain | None = None  # axial sizes that have to add up
+    drawn: dict[int, float] = field(default_factory=dict)  # drawn size of each used dimension
     annotations: list[Placed] = field(default_factory=list)  # where each dimension sits on the model
     intended_shift: float = 0.0  # largest move (mm) the dimensions and callouts asked for, against the drawn outline
 
@@ -591,9 +595,13 @@ def _orient(p0, p1, tol_deg=0.5):
 
 
 # ----------------------------------------------------------------------------- main
-def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, material: str | None = None) -> SectionResult:
+def section_to_part(
+    page: Page, sheet_scale: float = 1.0, exclude_boxes=None, material: str | None = None, values: dict[str, float] | None = None
+) -> SectionResult:
     lab, segs, bb, scale = find_section_view(page, sheet_scale)
     dims = drawing_dimensions(page, exclude_boxes)
+    apply_values(dims, values)
+    drawn: dict[int, float] = {}  # size of each used dimension as drawn
     notes: list[str] = []
     info: list[str] = []
     used: dict[int, str] = {}
@@ -751,6 +759,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
     eqs_z: list[tuple[dict[int, float], float, float]] = []  # (coeffs, rhs, weight)
     eqs_r: list[tuple[dict[int, float], float, float]] = []
     HARD = 1e4
+    row_dim: dict[int, int] = {}  # row of eqs_z -> dimension that set it
     r_taken: set[int] = set()
     # dimension index -> what it belongs to (turned into coordinates once the profile is solved)
     on_level: dict[int, tuple[int, bool]] = {}
@@ -767,10 +776,11 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
                     used[k] = f"checks Ø of r-level {rm[j]:.3f}"
                     on_level[k] = (j, True)
                     continue
-                eqs_r.append(({j: 1.0}, r, HARD))
+                eqs_r.append(({j: 1.0}, pd.build / 2, HARD))
+                drawn[k] = 2 * float(rm[j])
                 r_taken.add(j)
                 on_level[k] = (j, False)
-                used[k] = f"Ø{pd.value:g} → cylinder r={r:g} (measured {rm[j]:.3f})"
+                used[k] = f"Ø{pd.build:g} → cylinder r={pd.build / 2:g} (measured {rm[j]:.3f})"
     n_dia = sum(1 for d in dims if d.parsed.kind == DimKind.DIAMETER and not d.parsed.is_reference)
     unlabelled = lab.text == "unlabelled view"
     if not r_taken or (unlabelled and len(r_taken) < 0.5 * n_dia):
@@ -816,19 +826,29 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         ):
             used[k] = f"duplicate of an applied dimension ({pd.value:g})"
             continue
-        if pd.limit_kind:
+        if pd.limit_kind and pd.chosen is None:
             notes.append(
                 f"{d.raw}: built at {pd.value:g} (the stated {pd.limit_kind} value; "
                 f"matches the drawn {meas:.3f}). Please confirm."
             )
         z_taken.add((i, j))
         on_span[k] = (i, j, False)
-        eqs_z.append(({j: 1.0, i: -1.0}, pd.value, HARD))
-        used[k] = f"{d.raw} → axial distance {pd.value:g} (measured {meas:.3f})"
+        row_dim[len(eqs_z)] = k
+        eqs_z.append(({j: 1.0, i: -1.0}, pd.build, HARD))
+        drawn[k] = float(meas)
+        used[k] = f"{d.raw} → axial distance {pd.build:g} (measured {meas:.3f})"
     for i, j in sym_pairs:
         eqs_z.append(({i: 1.0, j: 1.0}, 0.0, HARD))  # mid plane at z = 0
     if not sym_pairs:
         eqs_z.append(({int(np.argmin(zm)): 1.0}, float(zm.min()), HARD))
+
+    chain = Chain(len(zm), [(co, b) for co, b, _ in eqs_z], row_dim)
+    for k, text in fit_chain(chain, dims).items():
+        info.append(text)
+        used[k] = (
+            f"{dims[k].raw} → axial distance {dims[k].parsed.build:g} (measured {drawn[k]:.3f}), adjusted so the widths add up"
+        )
+    eqs_z = [(co, dims[row_dim[i]].parsed.build if i in row_dim else b, w) for i, (co, b, w) in enumerate(eqs_z)]
 
     def solve(n, meas, eqs):
         rows, rhs = [], []
@@ -906,17 +926,18 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
             g = groups[gi]
             taken.add(gi)
             for t in g:
-                t.size = pd.value
+                t.size = pd.build
+            drawn[k] = meas
             d = dims[k]
             on_corner[k] = g
-            used[k] = f"{d.raw} → {len(g)} {what}(s) {pd.value:g}" + (
+            used[k] = f"{d.raw} → {len(g)} {what}(s) {pd.build:g}" + (
                 f"×{pd.angle_deg:g}°" if kind == DimKind.CHAMFER else f" (drawn {meas:.2f})"
             )
             if pd.multiplier not in (len(g), 2 * len(g), 1):
                 notes.append(f"{d.raw}: callout count {pd.multiplier} vs {len(g)} {what}s of that size in the profile.")
-            if pd.limit_kind:
+            if pd.limit_kind and pd.chosen is None:
                 notes.append(f"{d.raw}: built at {pd.value:g} (the stated {pd.limit_kind} value). Please confirm.")
-            if kind == DimKind.RADIUS and abs(meas - pd.value) > 0.25:
+            if kind == DimKind.RADIUS and abs(meas - pd.value) > 0.25 and pd.chosen is None:
                 notes.append(f"Fillets are drawn at about R{meas:.2f} but the callout says R{pd.value:g}; the callout was used.")
 
     apply_callouts(DimKind.RADIUS, fillets, "fillet")
@@ -959,12 +980,13 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         if not hit or not (fits or pd.kind == DimKind.CHAMFER or pd.upper is not None):
             continue
         for i, leg in hit:
-            slant_shape[i].leg = (leg, pd.value)
+            slant_shape[i].leg = (leg, pd.build)
+            drawn[k] = float(tapers[i][0 if leg == "z" else 1])
             if pd.kind == DimKind.CHAMFER:
                 a0 = math.degrees(math.atan2(tapers[i][0], tapers[i][1]))
                 slant_shape[i].from_radial = min((pd.angle_deg, 90 - pd.angle_deg), key=lambda v, a0=a0: abs(v - a0))
         on_taper[k] = hit
-        used[k] = f"{d.raw} → {len(hit)} taper(s) {pd.value:g} long"
+        used[k] = f"{d.raw} → {len(hit)} taper(s) {pd.build:g} long"
 
     # Angles: check against the drawn slanted sides (flank angle to the radial / axial direction,
     # and the included angle of a V between two flanks).
@@ -1115,7 +1137,7 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
                 Placed(
                     "chamfer",
                     dims[k].raw,
-                    value=pd.value,
+                    value=pd.build,
                     points=[_t((p + q) / 2) for p, q in ends],
                     angle_deg=pd.angle_deg,
                     index=k,
@@ -1136,7 +1158,10 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
         annotations.append(Placed("angle", dims[k].raw, value=ang, points=where, reference=True, index=k))
     for a in annotations:
         pd = dims[a.index].parsed
-        a.text = printed_text(a.raw, a.kind, pd.value, pd.is_limit_pair, pd.angle_deg)
+        a.text = printed_text(a.raw, a.kind, pd.build, pd.is_limit_pair, pd.angle_deg)
+        if not pd.is_limit_pair and abs(pd.build - pd.value) > 1e-9:  # the user's own size, then the sheet's text
+            sign = {"diameter": "Ø", "radius": "R"}.get(a.kind, "")
+            a.text = f"{sign}{pd.build:.10g} ({a.text.strip('()')})"
 
     part = RevolvedPart(
         segments=segs_out,
@@ -1149,6 +1174,8 @@ def section_to_part(page: Page, sheet_scale: float = 1.0, exclude_boxes=None, ma
     return SectionResult(
         part=part,
         dims=dims,
+        drawn=drawn,
+        chain=chain,
         used=used,
         view_bbox=bb,
         scale=scale,

@@ -40,7 +40,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.4.1"
+APP_VERSION = "0.5.0"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
 DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for", "Check"]
@@ -72,6 +72,8 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("DrawTo3D", "DrawTo3D")
         self.document: DrawingDocument | None = None
         self._job: Job | None = None
+        self._after_job = None  # runs once the current job has fully ended
+        self._draft_values: dict[str, dict[str, float]] = {}  # sizes entered in this session
 
         self._build_central()
         self._build_left_dock()
@@ -258,6 +260,40 @@ class MainWindow(QMainWindow):
         if not getattr(self, "document", None) or self._job is not None:
             return
         src = Path(self.document.source_path)
+        self._read_sizes(src, lambda values: self._choose_output(src, compare, values))
+
+    def _read_sizes(self, src: Path, then) -> None:
+        """Read the drawing in the background, let the user settle the open sizes, then ``then(values)``."""
+        from core.choices import propose
+
+        log.info("Reading the sizes of %s ...", src.name)
+
+        def ask(questions) -> None:
+            self._after_job = lambda: self._ask_values(src, questions, then)
+
+        self._run_job(ask, "Reading the sizes", propose, self.document)
+
+    def _ask_values(self, src: Path, questions, then) -> None:
+        from app.widgets.values_dialog import ValuesDialog
+        from core.choices import remembered
+
+        if not questions:
+            log.info("The drawing leaves no size open.")
+            then({})
+            return
+        previous = self._draft_values.get(str(src)) or remembered(src)
+        dlg = ValuesDialog(questions, previous, self)
+        if dlg.exec() != ValuesDialog.Accepted:
+            log.info("Conversion cancelled.")
+            return
+        values = dlg.values()
+        self._draft_values[str(src)] = values  # kept for another try if the build fails
+        for q in questions:
+            if abs(values[q.key] - q.suggested) > 1e-9:
+                log.info("Your size: %s built at %.10g (suggested %.10g)", q.text, values[q.key], q.suggested)
+        then(values)
+
+    def _choose_output(self, src: Path, compare: bool, values: dict[str, float]) -> None:
         start = str(Path(self.settings.value("last_export_dir", str(src.parent))) / (src.stem + ".step"))
         out, _ = QFileDialog.getSaveFileName(self, "Export STEP", start, "STEP files (*.step *.stp)")
         if not out:
@@ -270,21 +306,23 @@ class MainWindow(QMainWindow):
             if not ref:
                 return
         self.settings.setValue("last_export_dir", str(Path(out).parent))
-        self.convert_file(str(src), out, ref)
+        self.convert_file(str(src), out, ref, values=values)
 
-    def convert_file(self, src: str, out: str, ref: str | None = None, blocking: bool = False) -> None:
-
+    def convert_file(self, src: str, out: str, ref: str | None = None, blocking: bool = False, values=None) -> None:
         log.info("Converting %s → %s ...", Path(src).name, Path(out).name)
         if blocking:
-            self._on_converted(_convert_with_preview(src, out, ref))
+            self._on_converted(_convert_with_preview(src, out, ref, values))
             return
-        self._job = Job(_convert_with_preview, src, out, ref)
+        self._run_job(self._on_converted, "Conversion", _convert_with_preview, src, out, ref, values)
+
+    def _run_job(self, on_done, what: str, fn, *args) -> None:
+        self._job = Job(fn, *args)
         self._job.worker.progress.connect(self.progress.setValue)
-        self._job.worker.finished.connect(self._on_converted)
+        self._job.worker.finished.connect(on_done)
         self._job.worker.failed.connect(
-            lambda m: (log.error("Conversion failed: %s", m), QMessageBox.critical(self, "Conversion failed", m))
+            lambda m: (log.error("%s failed: %s", what, m), QMessageBox.critical(self, f"{what} failed", m))
         )
-        self._job.worker.cancelled.connect(lambda: log.info("Conversion cancelled."))
+        self._job.worker.cancelled.connect(lambda: log.info("%s cancelled.", what))
         self._job.thread.finished.connect(self._job_done)
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -300,6 +338,7 @@ class MainWindow(QMainWindow):
         from core.validate.drawing_check import VERDICT_TEXT, reasons
 
         self.last_conversion = res
+        self._remember_values(res)
         self._show_conversion(res)
         rep = Path(res.step_path).with_suffix(".report.json")
         rep.write_text(json.dumps(res.report(), indent=2, default=str), encoding="utf-8")
@@ -343,6 +382,18 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "Conversion complete", text)
 
+    def _remember_values(self, res) -> None:
+        from core.choices import keys_of, remember
+
+        dims = res.section.dims
+        chosen = {k: d.parsed.chosen for k, d in zip(keys_of(dims), dims, strict=True) if d.parsed.chosen is not None}
+        if not chosen or (res.verification or {}).get("verdict") == "FAIL":
+            return
+        try:
+            remember(res.recipe.source_drawing, chosen)
+        except OSError:
+            log.warning("Your sizes could not be saved for next time.")
+
     def _show_conversion(self, res) -> None:
         """Model tab, part family, dimension 'Used for' column and tree after a conversion."""
         tb = res.recipe.title_block
@@ -354,13 +405,17 @@ class MainWindow(QMainWindow):
         self.tabs.setTabText(self.tabs.indexOf(self.check_view), f"Check {mark}")
         self.tabs.setCurrentWidget(self.model_view)
         self._set_combo(self.family_combo, res.recipe.family)
-        used = {d["text"]: d["used_for"] for d in res.dimension_use}
-        col = DIM_COLUMNS.index("Used for")
+        # same text can occur twice on a sheet: hand the results out in sheet order
+        used: dict[str, list[dict]] = {}
+        for d in res.dimension_use:
+            used.setdefault(d["text"], []).append(d)
+        col, built = DIM_COLUMNS.index("Used for"), DIM_COLUMNS.index("Built at")
         for r in range(self.dim_table.rowCount()):
             item = self.dim_table.item(r, 0)
-            if item and item.text() in used:
-                self.dim_table.setItem(r, col, QTableWidgetItem(used[item.text()]))
-        # same text can occur twice on a sheet: hand the results out in sheet order
+            if item and used.get(item.text()):
+                d = used[item.text()].pop(0)
+                self.dim_table.setItem(r, col, QTableWidgetItem(d["used_for"]))
+                self.dim_table.setItem(r, built, QTableWidgetItem(f"{d['build_value']:.10g}"))
         results: dict[str, list[dict]] = {}
         for d in (res.verification or {}).get("dimensions", []):
             results.setdefault(d["text"], []).append(d)
@@ -388,6 +443,9 @@ class MainWindow(QMainWindow):
         has_doc = getattr(self, "document", None) is not None
         self.act_convert.setEnabled(has_doc)
         self.act_compare.setEnabled(has_doc)
+        then, self._after_job = self._after_job, None
+        if then:
+            then()
 
     def _on_failed(self, message: str) -> None:
         log.error("Import failed: %s", message)
@@ -616,6 +674,7 @@ class MainWindow(QMainWindow):
             self.open_file(urls[0].toLocalFile())
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._after_job = None
         if self._job:
             self._job.cancel()
             self._job.thread.wait(3000)
@@ -628,8 +687,8 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _convert_with_preview(src, out, ref=None, progress=lambda p: None, cancelled=lambda: False):
+def _convert_with_preview(src, out, ref=None, values=None, progress=lambda p: None, cancelled=lambda: False):
     """Worker-thread job. (The 3D view is built afterwards in the GUI thread: VTK needs it.)"""
     from core.pipeline import convert
 
-    return convert(src, out, ref, progress=progress, cancelled=cancelled)
+    return convert(src, out, ref, progress=progress, cancelled=cancelled, values=values)

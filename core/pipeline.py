@@ -53,14 +53,31 @@ class ConversionResult:
         }
 
 
+def read_section(doc, values: dict[str, float] | None = None):
+    """SectionResult of a loaded drawing, built at ``values`` where given (see core.choices)."""
+    from core.analysis.section_profile import SectionError, section_to_part
+
+    tb = doc.title_block
+    sheet_scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
+    try:
+        return section_to_part(doc.pages[0], sheet_scale, values=values)
+    except SectionError as exc:
+        if "scanned" in str(exc):
+            raise RuntimeError(str(exc)) from exc
+        raise RuntimeError(
+            f"{exc} Drawings without a dimensioned section view need the wireframe path, "
+            "which asks for a scale reference (overall Ø or length) in the GUI."
+        ) from exc
+
+
 def convert(
     drawing_path: str | Path,
     step_path: str | Path | None = None,
     reference_step: str | Path | None = None,
     progress=lambda p: None,
     cancelled=lambda: False,
+    values: dict[str, float] | None = None,
 ) -> ConversionResult:
-    from core.analysis.section_profile import SectionError, section_to_part
     from core.builders.revolved import build_revolved
     from core.export.step import export_step
     from core.importers import load_drawing
@@ -74,35 +91,29 @@ def convert(
     if cancelled():
         raise RuntimeError("Cancelled")
     tb = doc.title_block
-    sheet_scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
     page = doc.pages[0]
 
     t1 = time.perf_counter()
     dim_use: list[dict] = []
-    try:
-        sec = section_to_part(page, sheet_scale)
-        part = sec.part
-        for k, d in enumerate(sec.dims):
-            pd = d.parsed
-            dim_use.append(
-                {
-                    "text": d.raw,
-                    "kind": pd.kind.value,
-                    "build_value": pd.value,
-                    "limits": [pd.lower, pd.upper] if pd.upper is not None else None,
-                    "reference": pd.is_reference,
-                    "basic": pd.is_basic,
-                    "limit": pd.limit_kind,
-                    "used_for": sec.used.get(k, "not used"),
-                }
-            )
-    except SectionError as exc:
-        if "scanned" in str(exc):
-            raise RuntimeError(str(exc)) from exc
-        raise RuntimeError(
-            f"{exc} Drawings without a dimensioned section view need the wireframe path, "
-            "which asks for a scale reference (overall Ø or length) in the GUI."
-        ) from exc
+    sec = read_section(doc, values)
+    part = sec.part
+    for k, d in enumerate(sec.dims):
+        pd = d.parsed
+        dim_use.append(
+            {
+                "text": d.raw,
+                "kind": pd.kind.value,
+                "build_value": pd.build,
+                "suggested_value": pd.value,
+                "confirmed_by_user": pd.chosen is not None,
+                "adjusted_to_add_up": pd.chosen is None and pd.adjusted is not None,
+                "limits": [pd.lower, pd.upper] if pd.upper is not None else None,
+                "reference": pd.is_reference,
+                "basic": pd.is_basic,
+                "limit": pd.limit_kind,
+                "used_for": sec.used.get(k, "not used"),
+            }
+        )
     t["recipe"] = time.perf_counter() - t1
     progress(50)
 
@@ -185,10 +196,42 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--stl", help="also write an STL mesh")
     ap.add_argument("--png", help="also write a cut-away picture of the model")
     ap.add_argument("--report", help="JSON report path (default: <output>.report.json)")
+    ap.add_argument("--list-values", action="store_true", help="list the sizes the drawing leaves open, then stop")
+    ap.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        metavar="TEXT=VALUE",
+        help='build at your size: --set "54.98/54.96=54.98"',
+    )
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
     out = Path(a.output) if a.output else Path(a.drawing).with_suffix(".step")
-    res = convert(a.drawing, out, a.compare)
+    values = {}
+    if a.list_values or a.set:
+        from core.choices import ValueNotAllowed, parse_value, propose
+        from core.importers import load_drawing
+
+        asked = propose(load_drawing(a.drawing))
+        if a.list_values:
+            for q in asked:
+                print(f"{q.text}:  allowed {q.allowed};  suggested {q.suggested:.10g} ({q.why})")
+            return 0
+        for item in a.set:
+            text, _, value = item.rpartition("=")
+            hits = [q for q in asked if text.lstrip("Ø") in (q.text.lstrip("Ø"), q.key.split("|")[1])]
+            if not hits:
+                ap.error(f"--set: the drawing has no open dimension {text!r} (see --list-values)")
+            try:
+                values.update({q.key: parse_value(value) for q in hits})
+            except ValueError:
+                ap.error(f"--set: {value!r} is not a number")
+    try:
+        res = convert(a.drawing, out, a.compare, values=values)
+    except Exception as exc:
+        if a.set and isinstance(exc, ValueNotAllowed):
+            ap.error(str(exc))
+        raise
     if a.stl:
         from core.export.step import export_mesh
 
