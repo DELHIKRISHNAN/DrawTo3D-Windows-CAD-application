@@ -40,7 +40,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
 
 DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for", "Check"]

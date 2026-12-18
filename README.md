@@ -7,7 +7,7 @@ The drawing's **dimensions** decide the model, not the drawn lines. Stacked limi
 are built at the middle of their tolerance band, and anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.3.0):**
+**Status (v0.4.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.

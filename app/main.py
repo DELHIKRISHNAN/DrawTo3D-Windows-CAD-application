@@ -26,6 +26,10 @@ def main(argv: list[str] | None = None) -> int:
     import logging
 
     logging.getLogger(__name__).info("Log file: %s", log_file)
+    if len(argv) > 2 and argv[1] == "--self-test":
+        from app.selftest import run
+
+        return run(app, win, *argv[2:4])
     if len(argv) > 1:
         win.open_file(argv[1])
     return app.exec()
