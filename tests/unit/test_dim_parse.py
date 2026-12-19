@@ -74,7 +74,7 @@ def test_parse(text, kind, value, lower, upper, mult, ref, limit, angle):
         "04APR16",
         "SCALE 2:1",
         "12345-67",
-        "ECR 30086",
+        "ECR 12345",
         "SHEET 1 OF 1",
         "(10.5",
         "2 X 3",
