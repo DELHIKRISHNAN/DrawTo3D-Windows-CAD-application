@@ -55,6 +55,7 @@ class ParsedDim:
     is_limit_pair: bool = False  # only the two limits are printed, no value
     chosen: float | None = None  # the user's value within the limits
     adjusted: float | None = None  # moved inside its limits so that the widths add up
+    unclear: str = ""  # scans: why the number may be misread
 
     @property
     def build(self) -> float | None:
@@ -176,6 +177,8 @@ def parse_limit_pair(upper_text: str, lower_text: str) -> ParsedDim:
     if hi > 2 and lo < 0.5 * hi:  # two separate callouts above each other ("R0.5" over "79"), not limits
         raise NotADimension(f"{upper_text}/{lower_text}")
     kind = a.kind if a.kind != DimKind.LINEAR else b.kind
+    if lo > 10 and hi - lo > 0.1 * hi and kind in (DimKind.LINEAR, DimKind.DIAMETER):  # "Ø79" above "Ø62.3"
+        raise NotADimension(f"{upper_text}/{lower_text}")
     pd = ParsedDim(kind=kind, value=round((hi + lo) / 2, 9), upper=hi, lower=lo, multiplier=a.multiplier)
     pd.is_limit_pair = True
     return pd
@@ -335,7 +338,8 @@ def _is_surface_finish(page: Page, bb, size: float) -> bool:
     for s, xs, ys in _segs_in(page, bb[0] - size, bb[1], bb[2] + 2 * size, bb[3] + 2 * size):
         if len(s.points) == 2 and max(ys) - min(ys) > 0.5 * size and max(xs) - min(xs) > 0.3 * size:
             ends.append(max(s.points, key=lambda p: p[1]))
-    return any(abs(a[0] - b[0]) < 0.05 and abs(a[1] - b[1]) < 0.05 for i, a in enumerate(ends) for b in ends[i + 1 :])
+    near = 0.5 if page.scanned else 0.05
+    return any(abs(a[0] - b[0]) < near and abs(a[1] - b[1]) < near for i, a in enumerate(ends) for b in ends[i + 1 :])
 
 
 def _finish(page: Page, pd: ParsedDim, bb, size: float) -> ParsedDim | None:
@@ -441,7 +445,7 @@ def collect_dimensions(
                 continue
             bj = _bbox(rj)
             size = ri[0].size
-            if abs(rj[0].size - size) > 0.05 * size or not (0.5 * size < bj[1] - bi[1] < 1.8 * size):
+            if abs(rj[0].size - size) > (0.14 if page.scanned else 0.05) * size or not (0.5 * size < bj[1] - bi[1] < 1.8 * size):
                 continue
             if abs(bj[0] - bi[0]) > 0.4 * size and abs(bj[2] - bi[2]) > 0.4 * size:
                 continue
@@ -482,6 +486,8 @@ def collect_dimensions(
         bb = _bbox(row)
         if excluded(bb):
             continue
+        if row[0].enclosed and re.fullmatch(r"Ø?\s*\d*\.\d+(\s+[A-Z])+", t.strip()):
+            continue  # "0.13 A": a form / position tolerance frame, not a size
         # A dimension string is short; let the next row add words ("4.0 MIN THICKNESS").
         try:
             pd = parse_dim_text(t)
@@ -495,7 +501,7 @@ def collect_dimensions(
             and float(pd.value).is_integer()
             and "." not in t
         ):
-            if _is_balloon(page, bb, size):
+            if _is_balloon(page, bb, size) or (row[0].enclosed and not _has_box(page, bb, size)):
                 continue
         if pd.kind == DimKind.LINEAR and pd.upper is None and _is_surface_finish(page, bb, size):
             continue

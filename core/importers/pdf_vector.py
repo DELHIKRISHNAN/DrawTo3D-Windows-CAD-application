@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pymupdf as fitz
 
+from core.importers import scan_file
 from core.models.drawing import DrawingDocument, Page, Segment, SegmentKind, SourceKind, TextSpan
 
 log = logging.getLogger(__name__)
@@ -123,6 +124,7 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
     doc = fitz.open(path)
     pages: list[Page] = []
     warnings: list[str] = []
+    scanned = False
     try:
         for i, page in enumerate(doc):
             if cancelled and cancelled():
@@ -134,6 +136,16 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
             for p in page.get_drawings():
                 segments.extend(_segments_from_path(p, mat))
             texts = _texts_from_page(page, mat)
+            if scan_file.is_scan(page, len(segments)):
+                got, more = scan_file.read_pdf_page(page, i, cancelled or (lambda: False))
+                pages.append(got)
+                warnings += more
+                scanned = True
+                if progress:
+                    progress(int(100 * (i + 1) / len(doc)))
+                continue
+            if segments and not texts and len(segments) > 60:
+                texts = _outlined_text(page, i, warnings)
             rect = page.rect  # already the rotated (displayed) size
             pages.append(
                 Page(
@@ -145,18 +157,32 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
                 )
             )
             if not segments and not texts:
-                warnings.append(f"Page {i + 1} has no vector content; it is probably a scan (raster engine, M6).")
+                warnings.append(f"Page {i + 1} is empty.")
             elif not texts:
-                warnings.append(
-                    f"Page {i + 1} has geometry but no extractable text (text may be outlined); "
-                    "dimensions will need OCR or manual entry."
-                )
+                warnings.append(f"Page {i + 1} has lines but no readable text, so no dimensions were found.")
             if progress:
                 progress(int(100 * (i + 1) / len(doc)))
             log.info("PDF page %d: %d segments, %d text spans", i + 1, len(segments), len(texts))
     finally:
         doc.close()
-    return DrawingDocument(source_path=str(path), source_kind=SourceKind.PDF_VECTOR, pages=pages, import_warnings=warnings)
+    kind = SourceKind.RASTER if scanned else SourceKind.PDF_VECTOR
+    return DrawingDocument(source_path=str(path), source_kind=kind, pages=pages, import_warnings=warnings)
+
+
+def _outlined_text(page: fitz.Page, index: int, warnings: list[str]) -> list[TextSpan]:
+    from core.importers.ocr import OcrUnavailable
+
+    try:
+        texts = scan_file.read_pdf_text(page, index)
+    except OcrUnavailable as exc:
+        warnings.append(str(exc))
+        return []
+    if texts:
+        warnings.append(
+            f"The lettering on page {index + 1} is drawn as lines; it was read from the picture. "
+            "Compare the numbers with the sheet."
+        )
+    return texts
 
 
 def render_page_png(path: str | Path, page_index: int = 0, dpi: int = 200) -> bytes:

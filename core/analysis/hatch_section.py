@@ -24,6 +24,7 @@ MIN_HATCH = 8
 def hatch_lines(page: Page) -> list[tuple[tuple[float, float], tuple[float, float]]]:
     """Straight slanted strokes that belong to a family of parallel, evenly spaced lines."""
     fam = defaultdict(list)
+    tilt, miss = (1.2, 0.16) if page.scanned else (0.6, 0.06)  # a scan is read to about a pixel
     for s in page.segments:
         if len(s.points) != 2:
             continue
@@ -31,8 +32,8 @@ def hatch_lines(page: Page) -> list[tuple[tuple[float, float], tuple[float, floa
         if math.dist(a, b) < 0.8:
             continue
         ang = math.degrees(math.atan2(b[1] - a[1], b[0] - a[0])) % 180
-        if min(abs(ang - t) for t in (30, 45, 60, 120, 135, 150)) < 0.6:
-            fam[round(ang)].append((a, b))
+        if min(abs(ang - t) for t in (30, 45, 60, 120, 135, 150)) < tilt:
+            fam[min((30, 45, 60, 120, 135, 150), key=lambda t: abs(ang - t)) if page.scanned else round(ang)].append((a, b))
     out = []
     for ang, lines in fam.items():
         if len(lines) < MIN_HATCH:
@@ -45,7 +46,7 @@ def hatch_lines(page: Page) -> list[tuple[tuple[float, float], tuple[float, floa
             d = np.unique(np.round(off[near] - off[i], 2))
             # evenly spaced: neighbours at p, 2p, 3p on one side.  Other lines may lie between them
             # (the two halves of a section are often hatched out of step with each other).
-            pitch_ok = any(all(np.min(np.abs(d - k * p)) < 0.06 for k in (2, 3)) for p in d[(np.abs(d) > 0.3) & (np.abs(d) < 12)])
+            pitch_ok = any(all(np.min(np.abs(d - k * p)) < miss for k in (2, 3)) for p in d[(np.abs(d) > 0.3) & (np.abs(d) < 12)])
             if pitch_ok:
                 out.append(ln)
     return out
@@ -90,12 +91,30 @@ def material_polygons(page: Page) -> list:
         for a, b in lines:
             # sample densely: an extension line may cut a short piece off the end of a hatch line
             n = max(5, int(math.dist(a, b) / 0.15))
-            for t in np.linspace(0, 1, n + 2)[1:-1]:
+            skip = min(0.35 / max(math.dist(a, b), 1e-9), 0.35) if page.scanned else 0.0  # ends may poke out a little
+            for t in np.linspace(skip, 1 - skip, n + 2)[1:-1]:
                 pt = Point(a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
                 hit.update(int(k) for k in tree.query(pt, predicate="dwithin", distance=0.01))
+        if page.scanned:
+            _add_slivers(faces, tree, hit)
         mat = unary_union([faces[k] for k in hit]).buffer(0.005, join_style=2).buffer(-0.005, join_style=2)
         out.extend(g for g in getattr(mat, "geoms", [mat]) if g.area > 5)
     return out
+
+
+def _add_slivers(faces, tree, hit: set[int], largest: float = 1.0) -> None:
+    """Small faces that no hatch line runs through, but that lie mostly between hatched ones."""
+    for _ in range(3):
+        new = set()
+        for k, f in enumerate(faces):
+            if k in hit or f.area > largest:
+                continue
+            shared = sum(f.boundary.intersection(faces[j].boundary).length for j in map(int, tree.query(f)) if j in hit)
+            if shared > 0.6 * f.length:
+                new.add(k)
+        if not new:
+            return
+        hit |= new
 
 
 def mirrored_pairs(polys) -> list[tuple]:

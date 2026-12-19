@@ -48,6 +48,9 @@ class TextSpan(BaseModel):
     angle: float = 0.0  # degrees, 0 = horizontal, left-to-right
     size: float = 0.0  # font height in mm
     font: str = ""
+    doubt: str = ""  # text read from a picture: why it should be looked at ("" = read twice, same result)
+
+    enclosed: bool = False  # scans: inside a balloon, frame or table cell
 
     @property
     def cx(self) -> float:
@@ -75,6 +78,7 @@ class Page(BaseModel):
     segments: list[Segment] = Field(default_factory=list)
     texts: list[TextSpan] = Field(default_factory=list)
     source_dimensions: list[SourceDimension] = Field(default_factory=list)
+    scanned: bool = False  # lines and text were recovered from a picture
 
 
 class SourceKind(str, Enum):

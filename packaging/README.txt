@@ -11,7 +11,7 @@ Windows may say "Windows protected your PC", because the program is not signed.
 If you trust the person who gave it to you: More info > Run anyway.
 
 HOW TO USE
-1. Open: choose a PDF or DXF drawing exported from CAD.
+1. Open: choose a PDF or DXF drawing, or a scan (PDF, PNG, JPG, TIF, BMP; 300 dpi or more).
 2. Convert to STEP (Ctrl+E). A table shows the sizes the tolerances leave open:
    keep the suggested values or enter your own, confirm the unclear ones,
    then choose where to save the file.
@@ -20,7 +20,8 @@ A sample drawing is in _internal\samples\sample_flanged_bush.pdf
 
 WHAT IT CAN CONVERT
 Turned (round) parts with a dimensioned section view.
-Not yet: scanned drawings, and plates, brackets or housings.
+Not yet: plates, brackets or housings, and handwritten drawings.
+Scans: compare the numbers with the sheet. Numbers that were hard to read must be confirmed.
 Always read the Check tab before using a model.
 
 Everything runs on your computer; drawings are not sent anywhere.

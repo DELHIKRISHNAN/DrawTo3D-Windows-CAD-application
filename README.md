@@ -1,6 +1,6 @@
 # DrawTo3D
 
-Windows desktop app that converts 2D engineering drawings (vector PDF, DXF) into
+Windows desktop app that converts 2D engineering drawings (PDF, DXF, scans and pictures) into
 dimensionally correct 3D B-rep models and exports them as **STEP** (plus STL and a JSON report).
 
 The drawing's **dimensions** decide the model, not the drawn lines. A printed value is built
@@ -8,11 +8,13 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.5.0):**
+**Status (v0.6.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
-- Prismatic parts, scanned drawings and AI-assist are still to come.
+- Scanned drawings (picture PDFs, PNG, JPG, TIF, BMP) are read on your computer, see
+  [Scanned drawings](#scanned-drawings).
+- Prismatic parts and AI-assist are still to come.
 
 ## Screenshots
 
@@ -131,6 +133,21 @@ When a view is not drawn to scale, the one factor that makes most dimensions agr
 and applied, and the change is flagged. A flat plate is refused rather than built as a revolved
 part.
 
+## Scanned drawings
+
+A scan holds no lines or numbers, only dots. The app recovers both and then works as usual:
+
+- **Numbers** (`core/importers/raster.py`, `ocr.py`): the text recognition built into Windows 10/11 gives a
+  first reading. Every character is then compared with its look-alikes on the sheet. Ø and ± are told by shape.
+- **Lines** (`core/importers/trace.py`): strokes are thinned to their centre lines, split into thin
+  and outline strokes, and fitted with straight lines and arcs. A sheet scanned askew is turned straight.
+- A printed size still decides the model; the traced line only says which edge it belongs to.
+- A number that was hard to read is marked, and you must confirm or correct it before the model is built.
+
+Scan at 300 dpi or more, in black and white or grey. Very grainy or coarse scans, and large sheets (A0) scanned
+below 300 dpi, may be refused or end with the verdict FAIL in the Check tab; do not use such a model.
+Sizes the sheet does not print are measured from the picture, good to roughly 0.05-0.1 mm.
+
 ## How conversion works
 
 1. **Import.** Vector paths and text spans come from the PDF (PyMuPDF) or the DXF (ezdxf), in
@@ -200,6 +217,8 @@ Regenerate the screenshots: `.\.venv\Scripts\python -m tools.screenshots`.
 
 ```
 core/importers     pdf_vector.py, dxf.py        ─► DrawingDocument (sheet mm, y down)
+                   scan_file.py, raster.py,        scans: picture → characters and strokes → the same
+                   ocr.py, trace.py                DrawingDocument
 core/analysis      titleblock.py                   title block, units, projection, CONFIDENTIAL
                    dim_parse.py                    dimension text → value, limits, kind, flags
                    section_profile.py              section view → dimension-driven half profile
@@ -227,7 +246,9 @@ calls.
 - MIN/MAX callouts are built at the stated value and flagged for confirmation.
 - Basic dimensions to construction points (not profile corners) are cross-checks only.
 - General-tolerance values that are drawn as graphics rather than text are flagged, not read.
-- Scanned/raster drawings (OCR) and AI-assist are not implemented yet.
+- Scans need the text recognition of Windows 10/11 with English (or another Latin-script language) installed.
+  Handwritten drawings and photos taken at an angle are not supported.
+- AI-assist is not implemented yet.
 - The Windows setup file is not code-signed, so Windows shows an "unknown publisher" warning.
   Build it with `python -m PyInstaller -y --distpath dist --workpath build packaging/drawto3d.spec`,
   then `python packaging/make_setup.py` (writes the zip and one `DrawTo3D-<version>-Setup.exe` to `dist`).

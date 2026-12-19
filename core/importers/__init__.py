@@ -4,17 +4,32 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from core.models.drawing import DrawingDocument
+from core.models.drawing import DrawingDocument, SourceKind
 
-SUPPORTED_EXTENSIONS = {".pdf", ".dxf", ".dwg"}
-RASTER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+RASTER_EXTENSIONS = {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"}
+SUPPORTED_EXTENSIONS = {".pdf", ".dxf", ".dwg"} | RASTER_EXTENSIONS
+
+
+_last_scan: tuple | None = None  # ((file, size, time), document): reading a scan takes many seconds
 
 
 def load_drawing(path: str | Path, progress=None, cancelled=None) -> DrawingDocument:
-    """Import a drawing and parse its title block."""
+    """Import a drawing and parse its title block.  The last scan is kept, so converting it does not read it again."""
+    global _last_scan
+    path = Path(path)
+    state = path.stat() if path.exists() else None
+    key = (str(path.resolve()), state.st_size, state.st_mtime_ns) if state else None
+    if key and _last_scan and _last_scan[0] == key:
+        return _last_scan[1].model_copy(deep=True)
+    doc = _load(path, progress, cancelled)
+    if key and doc.source_kind == SourceKind.RASTER:
+        _last_scan = (key, doc.model_copy(deep=True))
+    return doc
+
+
+def _load(path: Path, progress, cancelled) -> DrawingDocument:
     from core.analysis.titleblock import parse_title_block
 
-    path = Path(path)
     ext = path.suffix.lower()
     if ext == ".pdf":
         from core.importers.pdf_vector import import_pdf
@@ -25,7 +40,9 @@ def load_drawing(path: str | Path, progress=None, cancelled=None) -> DrawingDocu
 
         doc = import_dxf(path, progress, cancelled)
     elif ext in RASTER_EXTENSIONS:
-        raise NotImplementedError("Scanned drawings (raster engine) arrive in milestone M6.")
+        from core.importers.scan_file import import_picture
+
+        doc = import_picture(path, progress, cancelled)
     else:
         raise ValueError(f"Unsupported file type: {ext}")
     if doc.pages:

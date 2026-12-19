@@ -40,8 +40,11 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.5.0"
-OPEN_FILTER = "Drawings (*.pdf *.dxf *.dwg);;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;All files (*)"
+APP_VERSION = "0.6.0"
+PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
+OPEN_FILTER = (
+    f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
+)
 
 DIM_COLUMNS = ["Text", "Type", "Limits", "Built at", "Confidence", "Tags", "Used for", "Check"]
 
@@ -85,7 +88,7 @@ class MainWindow(QMainWindow):
         self._log_bridge = _LogBridge()
         self._log_bridge.message.connect(self._append_log)
         logging.getLogger().addHandler(self._log_bridge)
-        log.info("DrawTo3D %s ready. Open a drawing (PDF or DXF) to begin.", APP_VERSION)
+        log.info("DrawTo3D %s ready. Open a drawing (PDF, DXF or a scan) to begin.", APP_VERSION)
 
     # ------------------------------------------------------------------ layout
     def _build_central(self) -> None:
@@ -227,11 +230,6 @@ class MainWindow(QMainWindow):
         """Import a drawing in a background thread (``blocking`` is for tests/CLI)."""
         p = Path(path)
         ext = p.suffix.lower()
-        if ext in RASTER_EXTENSIONS:
-            QMessageBox.information(
-                self, "Not yet supported", "Scanned drawings are handled by the raster engine (milestone M6)."
-            )
-            return
         if ext not in SUPPORTED_EXTENSIONS:
             QMessageBox.warning(self, "Unsupported file", f"{p.name}: unsupported file type.")
             return

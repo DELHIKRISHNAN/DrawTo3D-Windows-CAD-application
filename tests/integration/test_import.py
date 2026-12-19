@@ -85,10 +85,10 @@ def test_dwg_without_converter_gives_clear_message(tmp_path, monkeypatch):
         load_drawing(f)
 
 
-def test_raster_is_reported_as_later_milestone(tmp_path):
+def test_damaged_picture_is_reported(tmp_path):
     f = tmp_path / "scan.png"
     f.write_bytes(b"")
-    with pytest.raises(NotImplementedError, match="M6"):
+    with pytest.raises(ValueError, match="not a picture"):
         load_drawing(f)
 
 

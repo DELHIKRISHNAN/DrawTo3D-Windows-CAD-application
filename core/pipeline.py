@@ -62,8 +62,6 @@ def read_section(doc, values: dict[str, float] | None = None):
     try:
         return section_to_part(doc.pages[0], sheet_scale, values=values)
     except SectionError as exc:
-        if "scanned" in str(exc):
-            raise RuntimeError(str(exc)) from exc
         raise RuntimeError(
             f"{exc} Drawings without a dimensioned section view need the wireframe path, "
             "which asks for a scale reference (overall Ø or length) in the GUI."

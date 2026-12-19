@@ -28,6 +28,7 @@ from core.models.drawing import Page, TextSpan
 log = logging.getLogger(__name__)
 
 DETAIL_RE = re.compile(r"^\s*(?:DETAIL(?:\s+VIEW)?|VIEW\s+IN\s+CIRCLE|VIEW)(?:\s+|\s*-\s*)([A-Z]{1,2})\b", re.I)
+ENLARGED_RE = re.compile(r"^\s*ENLARGED\s+(?:VIEW|DETAIL)\s*(?:OF\s+)?(.*)$", re.I)  # named by what it shows
 AGREE_MM = 0.03  # a detail differing from the main view by less than this is just registration noise
 SCALE_RE = re.compile(r"SCALE\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", re.I)
 
@@ -56,6 +57,7 @@ def find_detail_views(page: Page, rows: list[TextSpan], heavy_clusters, main_bbo
     out: list[DetailView] = []
     for lab in rows:
         m = DETAIL_RE.match(normalise(lab.text))
+        m = m or ENLARGED_RE.match(re.split(r"\bSCALE\b", normalise(lab.text))[0])
         if not m:
             continue
         sm = SCALE_RE.search(lab.text)
@@ -98,7 +100,15 @@ def find_detail_views(page: Page, rows: list[TextSpan], heavy_clusters, main_bbo
                     group.append(c)
                     changed = True
         all_segs = [s for g in group for s in g[0]]
-        out.append(DetailView(m.group(1).upper(), scale, lab, all_segs, _union_bb([g[1] for g in group])))
+        out.append(
+            DetailView(
+                m.group(1).strip().title() if len(m.group(1)) > 2 else m.group(1).upper() or "view",
+                scale,
+                lab,
+                all_segs,
+                _union_bb([g[1] for g in group]),
+            )
+        )
     return out
 
 
@@ -259,9 +269,11 @@ def _shown_region(dv: DetailView, profile: Polygon):
     return unary_union([cov, *extra]).buffer(0) if extra else cov
 
 
-def merge(profile: Polygon, details: list[DetailView]) -> Polygon:
+def merge(profile: Polygon, details: list[DetailView], fuzz: float = 0.0) -> Polygon:
     """Inside each registered detail's coverage, take the detail's material faces instead of
-    the main view's.  A detail face is material when most of it is material in the main view."""
+    the main view's.  ``fuzz`` (scans) is how far the two views may disagree by drawing accuracy alone.
+    A detail face is material when most of it is material in the main view.
+    """
     out = profile
     for dv in details:
         if dv.coverage is None or not dv.regions:
@@ -276,7 +288,10 @@ def merge(profile: Polygon, details: list[DetailView]) -> Polygon:
         ]
         if not mat:
             continue
-        merged = unary_union([out.difference(cov), *mat]).buffer(0)
+        rest = out.difference(cov)
+        if fuzz and rest.buffer(-fuzz, join_style=2).is_empty:
+            rest = Polygon()  # only slivers: the detail shows the whole section
+        merged = unary_union([rest, *mat]).buffer(0)
         # remove hairline walls/slivers left where the detail meets the main view's outline
         merged = merged.buffer(-1e-3, join_style=2).buffer(1e-3, join_style=2)
         if merged.geom_type == "MultiPolygon":

@@ -81,6 +81,8 @@ def parse_value(text: str) -> float:
 
 def allowed_range(pd) -> tuple[float | None, float | None]:
     """Absolute limits of a parsed dimension; None on a side the sheet leaves open."""
+    if pd.unclear:  # the number itself may be misread: the user may correct it to anything
+        return None, None
     if pd.lower is not None and pd.upper is not None:
         return pd.lower, pd.upper
     return (pd.value if pd.limit_kind == "MIN" else None, pd.value if pd.limit_kind == "MAX" else None)
@@ -106,11 +108,17 @@ def apply_values(dims, values: dict[str, float] | None) -> None:
         why = range_problem(float(v), *allowed_range(d.parsed))
         if why:
             raise ValueNotAllowed(f"{d.raw}: {why}.")
-        d.parsed.chosen = float(v)
+        pd = d.parsed
+        pd.chosen = float(v)
+        if pd.unclear and pd.lower is not None and not pd.lower - EPS <= pd.chosen <= (pd.upper or 0) + EPS:
+            pd.lower = pd.upper = None  # the reader was wrong, so its limits are too
+            pd.is_limit_pair = False
 
 
 def chain_limits(pd) -> tuple[float | None, float | None]:
     """Like allowed_range, but a size printed without any tolerance stays as printed."""
+    if pd.unclear and pd.lower is not None and pd.upper is not None:
+        return pd.lower, pd.upper
     lo, hi = allowed_range(pd)
     return (pd.value, pd.value) if lo is None and hi is None else (lo, hi)
 
@@ -196,7 +204,7 @@ def questions(section) -> OpenSizes:
         drawn = section.drawn.get(k)
         corner = pd.kind in (DimKind.RADIUS, DimKind.CHAMFER)
         mismatch = corner and drawn is not None and abs(drawn - pd.value) > CLEARLY_OFF
-        if lo is None and hi is None and not mismatch:
+        if lo is None and hi is None and not mismatch and not pd.unclear:
             continue
         if lo is not None and hi is not None and hi - lo < EPS:
             continue
@@ -221,6 +229,8 @@ def questions(section) -> OpenSizes:
             why += f"; drawn as {size:.2f}" + (", outside the limits" if outside else "")
             if not outside and all(abs(size - v) > 1e-6 for _, v in opts):
                 opts.append(("As drawn", size))
+        if pd.unclear:
+            why = f"Hard to read on the scan ({pd.unclear}). Compare with the sheet"
         out.append(
             Question(
                 key=keys[k],
@@ -230,7 +240,7 @@ def questions(section) -> OpenSizes:
                 upper=hi,
                 suggested=pd.value,
                 why=why,
-                must_confirm=bool(pd.limit_kind) or bool(mismatch),
+                must_confirm=bool(pd.limit_kind) or bool(mismatch) or bool(pd.unclear),
                 options=opts,
             )
         )

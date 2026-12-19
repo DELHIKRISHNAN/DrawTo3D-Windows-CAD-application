@@ -29,6 +29,22 @@ def _linked_widths_work() -> bool:
     return abs(got[1] - 19.9) < 1e-6
 
 
+def _scan_works(out: Path) -> str:
+    """Photograph the sample sheet and convert the picture: 'ok', or why not."""
+    import pymupdf
+
+    from core.importers.ocr import OcrUnavailable
+    from core.pipeline import convert
+
+    png = out / "selftest_scan.png"
+    pymupdf.open(str(sample_drawing()))[0].get_pixmap(dpi=300).save(str(png))
+    try:
+        a, b = convert(str(sample_drawing())).solid.Volume(), convert(str(png)).solid.Volume()
+    except OcrUnavailable as exc:
+        return f"not available: {exc}"
+    return "ok" if abs(b / a - 1) < 0.005 else f"volume off by {100 * (b / a - 1):.2f} %"
+
+
 def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     from PySide6.QtWidgets import QMessageBox
 
@@ -51,6 +67,7 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
         dlg.close()
         result["sizes_offered"] = len(values)
         result["linked_widths"] = _linked_widths_work()
+        result["scan"] = _scan_works(out)
         win._remember_values = lambda res: None  # a test must not leave answers behind
         win.convert_file(str(src), str(out / "selftest.step"), blocking=True, values=values)
         app.processEvents()
@@ -67,6 +84,7 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
             view.plotter.screenshot(str(out / "selftest_3d.png"))
         win.grab().save(str(out / "selftest_window.png"))
         result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"] and result["linked_widths"]
+        result["ok"] = result["ok"] and not result["scan"].startswith("volume")
     except Exception:  # noqa: BLE001 - the report must be written whatever happens
         result["error"] = traceback.format_exc()
     (out / "selftest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

@@ -42,6 +42,7 @@ LABEL_RE = re.compile(
     r"^\s*(?:(?:SECT(?:ION)?\.?(?:\s+VIEW)?|VIEW)(?:\s+|\s*-\s*))?([A-Z]{1,2})\s*[-–]?\s*\1\b(?:\s*\(?SCALE\s*[\d.]+\s*:\s*[\d.]+\)?)?\s*$",
     re.I,
 )
+SINGLE_LABEL_RE = re.compile(r"^\s*SECT(?:ION)?\.?(?:\s+VIEW)?\s+[A-Z]\s*$", re.I)  # "SECT A"
 SCALE_RE = re.compile(r"SCALE\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)", re.I)
 
 
@@ -92,10 +93,7 @@ def _outline_width(page: Page) -> float:
     total = sum(by_w.values())
     heavy = [w for w, L in by_w.items() if L > min(150.0, max(40.0, 0.05 * total))]
     if not heavy and len(page.segments) < 50:
-        raise SectionError(
-            "This sheet has no vector linework: it is a scanned image. Export the drawing from CAD as a vector PDF or DXF "
-            "(scanned drawings are not supported yet)."
-        )
+        raise SectionError("This sheet has almost no lines, so there is no part to read on it.")
     if not heavy:
         raise SectionError("No outline stroke width found.")
     return max(heavy)
@@ -181,7 +179,8 @@ def drawing_dimensions(page: Page, exclude_boxes=None) -> list[DimCandidate]:
     for d in dims:
         p = d.parsed
         plain = p.kind == DimKind.LINEAR and p.upper is None and p.multiplier == 1 and not p.limit_kind
-        if plain and _in_table(page, d.bbox):
+        zone = re.fullmatch(r"C\d+", d.raw.strip())  # a sheet zone in the revision table reads like a chamfer
+        if (plain or zone) and _in_table(page, d.bbox):
             continue
         if any(_box_gap(d.bbox, v) <= (reach if plain else far) for v in views):
             keep.append(d)
@@ -265,6 +264,7 @@ def label_rows(page: Page) -> list[TextSpan]:
 def find_section_view(page: Page, sheet_scale: float = 1.0):
     rows = label_rows(page)
     labels = [t for t in rows if LABEL_RE.match(normalise(t.text))]
+    labels = labels or [t for t in rows if SINGLE_LABEL_RE.match(normalise(t.text))]
     w = _outline_width(page)
     heavy = [s for s in page.segments if abs(s.width - w) < 0.02 and len(s.points) >= 2]
     clusters = [
@@ -274,7 +274,8 @@ def find_section_view(page: Page, sheet_scale: float = 1.0):
         and c[1][2] - c[1][0] < 0.8 * page.width_mm
         and c[1][3] - c[1][1] < 0.8 * page.height_mm
     ]
-    if labels:
+    one_weight = page.scanned and len({round(s.width, 2) for s in page.segments}) == 1
+    if labels and not (one_weight and _hatched_views(page)):  # all lines alike: clusters say nothing
         best = None
         for lab in labels:
             for segs, bb in clusters:
@@ -311,7 +312,7 @@ def find_section_view(page: Page, sheet_scale: float = 1.0):
     return lab, segs, bb, sheet_scale
 
 
-def _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, info, notes):
+def _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, info, notes, paper: float = 1.0):
     """Register enlarged detail views on the section and use their geometry where they show it."""
     from core.analysis import detail_views as dvw
 
@@ -321,7 +322,9 @@ def _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, in
         return poly
     heavy = [s for s in page.segments if abs(s.width - w) < 0.02 and len(s.points) >= 2]
     clusters = _clusters(heavy)
-    details = dvw.find_detail_views(page, label_rows(page), clusters, bb, scale)
+    details = dvw.find_detail_views(page, label_rows(page), clusters, bb, scale / paper)
+    for dv in details:
+        dv.scale *= paper
     if not details:
         return poly
 
@@ -357,7 +360,7 @@ def _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, in
             )
     if not placed:
         return poly
-    new = dvw.merge(poly, placed)
+    new = dvw.merge(poly, placed, 0.2 if page.scanned else 0.0)
     for dv in placed:
         if dv.used and dv.note.startswith("changed"):
             notes.append(
@@ -420,6 +423,62 @@ def _scale_correction(poly: Polygon, dims) -> tuple[float, int, int]:
     return float(np.mean(hits)), sup, len(per_dim)
 
 
+def _paper_scale(poly: Polygon, dims) -> tuple[float, int, int]:
+    """Like _scale_correction, for a scan: which one size of the paper puts most dimensions inside their own
+    limits?  A tight, large dimension says more than a small one."""
+    pts = np.array(poly.exterior.coords)
+    rr = np.unique(np.round(pts[:, 1], 3))
+    zz = np.unique(np.round(pts[:, 0], 3))
+    dz = np.unique(np.round(np.abs(zz[:, None] - zz[None, :])[np.triu_indices(len(zz), 1)], 3))
+    items = []
+    for d in dims:
+        pd = d.parsed
+        if pd.is_reference or pd.is_basic or not pd.value or pd.value < 5 or pd.kind not in (DimKind.DIAMETER, DimKind.LINEAR):
+            continue
+        if pd.kind == DimKind.LINEAR and pd.upper is None and d.confidence < 0.8:
+            continue
+        m = 2 * rr if pd.kind == DimKind.DIAMETER else dz
+        half = max((pd.upper - pd.lower) / 2 if pd.upper is not None else 0.0, 0.0)
+        slack = (half + 0.08) / pd.value
+        r = m / pd.value
+        items.append((r[(r > 0.85) & (r < 1.18)], slack, 1 / (slack + 0.002)))
+    items = [i for i in items if len(i[0])]
+    if not items:
+        return 1.0, 0, 0
+    cands = np.unique(np.round(np.concatenate([r for r, _, _ in items]), 5))
+    err = np.array([np.min(np.abs(r[None, :] / cands[:, None] - 1), axis=1) / slack for r, slack, _ in items])
+    w = np.array([i[2] for i in items])[:, None]
+    score = (w * np.clip(1.2 - err, 0, 1)).sum(0)
+    c = cands[int(np.argmax(score - 1e-3 * np.abs(cands - 1)))]
+    if abs(c - 1) < 0.004:  # so little may be the tracing: believe it only if it explains more dimensions
+
+        def explained(f):
+            return sum(bool(np.min(np.abs(r / f - 1)) <= slack * 1.2) for r, slack, _ in items)
+
+        if explained(1.0) >= explained(c):
+            return 1.0, explained(1.0), len(items)
+    num = den = 0.0
+    n = 0
+    for r, slack, wgt in items:
+        q = r[np.argmin(np.abs(r / c - 1))]
+        if abs(q / c - 1) <= slack * 1.2:
+            n += 1
+            num += wgt**2 * q
+            den += wgt**2
+    return (num / den if den else float(c)), n, len(items)
+
+
+def _matching_diameters(poly: Polygon, dims, k: float) -> int:
+    levels = 2 * np.unique(np.round(np.array(poly.exterior.coords)[:, 1], 3)) / k
+    n = 0
+    for d in dims:
+        pd = d.parsed
+        if pd.kind == DimKind.DIAMETER and pd.value and not pd.is_reference:
+            half = (pd.upper - pd.lower) / 2 if pd.upper is not None else 0.0
+            n += bool(np.min(np.abs(levels - pd.value)) <= half + 0.08)
+    return n
+
+
 def _circle_fit(pts: np.ndarray):
     A = np.c_[2 * pts, np.ones(len(pts))]
     b = (pts**2).sum(1)
@@ -470,7 +529,7 @@ def _profile_polygon(segs, axis_is_horizontal: bool, axis_pos: float, centre: fl
     return mats[0], [p for p in mats[1:] if p.area > 0.05 * mats[0].area]
 
 
-def _split_profile(poly: Polygon, scale: float):
+def _split_profile(poly: Polygon, scale: float, rough: float = 0.0):
     """Exterior ring -> list of ('line', p0, p1) / ('arc', pts) primitives, CCW."""
     ring = poly.exterior
     if not ring.is_ccw:
@@ -527,7 +586,57 @@ def _split_profile(poly: Polygon, scale: float):
         else:
             prims.append(("line", edges[i][0], edges[i][1]))
         k += 1
+    if rough:  # traced from a picture: a curve flatter than the tracing error is a straight side
+        prims = [p if p[0] == "line" or _sagitta(p[1]) > rough else ("line", p[1][0], p[1][-1]) for p in prims]
+        return _one_side(_merge_lines(_split_s_curves(prims), rough), rough)
     return _merge_lines(_split_s_curves(prims))
+
+
+def _one_side(prims, rough: float):
+    """Straight pieces that run the same way to within a few degrees are a single side."""
+    out = list(prims)
+    i = 0
+    while i < len(out) and len(out) > 3:
+        p, q = out[i - 1], out[i]
+        if p[0] == q[0] == "line":
+            a, b, c = (np.asarray(v) for v in (p[1], p[2], q[2]))
+            u, v = b - a, c - b
+            w = (c - a) / max(np.linalg.norm(c - a), 1e-12)
+            same = u @ v > math.cos(math.radians(4)) * np.linalg.norm(u) * np.linalg.norm(v)
+            if same and abs(w[0] * (b - a)[1] - w[1] * (b - a)[0]) < 3 * rough:
+                out[i] = ("line", a, c)
+                del out[i - 1]
+                continue
+        i += 1
+    return out
+
+
+def _close_corners(mains, treat):
+    """Two sides that run almost the same way have their common corner far from where the outline turns.
+    The piece drawn between them is then a side of its own."""
+    out_m, out_t = [], []
+    for k, (m, t) in enumerate(zip(mains, treat, strict=True)):
+        out_m.append(m)
+        nxt = mains[(k + 1) % len(mains)]
+        a, b = np.array(m.p1), np.array(nxt.p0)
+        u, v = a - np.array(m.p0), np.array(nxt.p1) - b
+        u, v = u / max(np.linalg.norm(u), 1e-12), v / max(np.linalg.norm(v), 1e-12)
+        cross = u[0] * v[1] - u[1] * v[0]
+        gap = float(np.linalg.norm(b - a))
+        reach = np.inf if abs(cross) < 1e-9 else abs(((b - a)[0] * v[1] - (b - a)[1] * v[0]) / cross)
+        same_level = m.orient == nxt.orient != "slanted" and reach == np.inf
+        if t.kind != "sharp" and gap > 0.02 and reach > 2 * gap + 0.3 and not same_level:
+            out_t.append(Corner("sharp"))
+            out_m.append(MainLine(_orient(a, b), tuple(a), tuple(b)))
+            t = Corner("sharp")
+        out_t.append(t)
+    return out_m, out_t
+
+
+def _sagitta(pts: np.ndarray) -> float:
+    d = pts[-1] - pts[0]
+    n = np.linalg.norm(d)
+    return float("inf") if n < 1e-9 else float(np.max(np.abs(d[0] * (pts - pts[0])[:, 1] - d[1] * (pts - pts[0])[:, 0])) / n)
 
 
 def _split_s_curves(prims):
@@ -598,8 +707,44 @@ def _orient(p0, p1, tol_deg=0.5):
 def section_to_part(
     page: Page, sheet_scale: float = 1.0, exclude_boxes=None, material: str | None = None, values: dict[str, float] | None = None
 ) -> SectionResult:
+    """Read the section view of a sheet.  A full section shows the part twice, mirrored at its axis; on a scan
+    one half may be spoilt (something else is drawn over it), so the half that explains the sizes better counts."""
+    if not page.scanned:
+        return _read_half(page, sheet_scale, exclude_boxes, material, values)
+    got, problem = [], None
+    for other in (False, True):
+        try:
+            got.append(_read_half(page, sheet_scale, exclude_boxes, material, values, other))
+        except SectionError as exc:
+            problem = problem or exc
+    if not got:
+        raise problem
+    return max(got, key=_explained)  # the first one when both are alike
+
+
+def _explained(res: SectionResult) -> float:
+    """Sizes that drive the model, less the sides without a size and less what is off the drawn outline."""
+    driving = sum("check" not in u.split(" ")[0] for u in res.used.values())
+    ring = [q for s in res.part.segments for q in ((s.start, s.mid) if s.mid else (s.start,))]
+    built = Polygon(ring)
+    if not built.is_valid:  # the outline crosses itself
+        return -100.0
+    off = built.symmetric_difference(res.drawn_profile).area / max(res.drawn_profile.area, 1e-9)
+    return driving - 0.5 * sum("is not dimensioned" in n for n in res.part.notes) - 100 * max(off - 0.02, 0)
+
+
+def _read_half(
+    page: Page,
+    sheet_scale: float,
+    exclude_boxes,
+    material: str | None,
+    values: dict[str, float] | None,
+    other_half: bool = False,
+) -> SectionResult:
     lab, segs, bb, scale = find_section_view(page, sheet_scale)
     dims = drawing_dimensions(page, exclude_boxes)
+    for d in dims:
+        d.parsed.unclear = next((s.doubt for s in d.spans if s.doubt), "")
     apply_values(dims, values)
     drawn: dict[int, float] = {}  # size of each used dimension as drawn
     notes: list[str] = []
@@ -611,6 +756,7 @@ def section_to_part(
         raise SectionError("No Ø dimension found; cannot tell the axis of the section.")
     max_d = max(d.parsed.value for d in dia)
     w, h = (bb[2] - bb[0]) / scale, (bb[3] - bb[1]) / scale
+    known_axis: bool | None = None
 
     def frame(horiz):
         return ((bb[1] + bb[3]) / 2, (bb[0] + bb[2]) / 2) if horiz else ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2)
@@ -626,7 +772,31 @@ def section_to_part(
             return support + 0.5, k  # at the stated scale: wins a tie
         return support, k
 
+    if page.scanned:
+        best = None
+        for ratio in (1, 2, 0.5, 5, 4, 2.5, 3, 10, 0.2, 0.4, 0.25, 0.1):
+            for hz in (True, False):
+                try:
+                    pg, _ = _profile_polygon(segs, hz, *frame(hz), scale * ratio)
+                except SectionError:
+                    continue
+                near = _paper_scale(pg, dims)
+                # Ø sizes decide: lengths in a busy drawing often fit something by chance
+                score = (3 * _matching_diameters(pg, dims, near[0]) + near[1] + (1.5 if ratio == 1 else 0), hz, ratio)
+                if near[1] >= 3 and (best is None or score[0] > best[0]):
+                    best = score
+        if best is not None:
+            if best[2] != 1:
+                notes.append(
+                    f"The view is drawn at {_ratio_text(scale * best[2])}, not the stated {_ratio_text(scale)}; "
+                    "the dimensions were used to find this. Please check."
+                )
+            scale *= best[2]
+            w, h = w / best[2], h / best[2]
+            known_axis = best[1]
     sh, sv = fit_score(True), fit_score(False)
+    if known_axis is not None:
+        sh, sv = (1, 1.0) if known_axis else (0, 1.0), (0, 1.0) if known_axis else (1, 1.0)
     if sh[0] != sv[0]:
         horiz = sh[0] > sv[0]
     else:
@@ -635,10 +805,27 @@ def section_to_part(
     axis_pos, centre = frame(horiz)
     info.append(f"Section '{lab.text.strip()}' at scale {scale:g}:1, axis {'horizontal' if horiz else 'vertical'} on the sheet.")
 
-    poly, others = _profile_polygon(segs, horiz, axis_pos, centre, scale)
+    half = segs
+    if other_half:
+        half = [
+            s.model_copy(update={"points": [(x, 2 * axis_pos - y) if horiz else (2 * axis_pos - x, y) for x, y in s.points]})
+            for s in segs
+        ]
+    poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
     # Is the view drawn to the stated scale?  Find the one factor that makes most dimensions
     # agree with the drawn geometry; correct the scale only when several independent dimensions agree.
     k, support, n_dims = _scale_correction(poly, dims)
+    paper = 1.0  # a scan may be a few percent larger or smaller than the sheet, all views alike
+    if page.scanned:
+        near = _paper_scale(poly, dims)
+        if abs(k - 1) < 0.18 or near[1] >= 3:
+            k, support, n_dims = near
+    if page.scanned and support >= 3 and support >= 0.5 * n_dims and abs(k - 1) < 0.18:
+        paper = k
+        scale *= k
+        info.append(f"The scan is {100 * (k - 1):+.1f} % off the sheet's real size ({support} dimensions agree); corrected.")
+        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
+        k = 1.0
     if abs(k - 1) > 0.004 and support >= 3 and support >= 0.6 * n_dims:
         new_scale = scale * k
         if abs(k - 1) > 0.05:
@@ -652,11 +839,11 @@ def section_to_part(
                 f"{support} of {n_dims} dimensions agree); the dimensions drive the model."
             )
         scale = new_scale
-        poly, others = _profile_polygon(segs, horiz, axis_pos, centre, scale)
-    poly = _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, info, notes)
+        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
+    poly = _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, info, notes, paper)
     if others:
         notes.append(f"{len(others)} further closed region(s) in the section were ignored; check the profile.")
-    prims = _split_profile(poly, scale)
+    prims = _split_profile(poly, scale, min(0.06 / scale, 0.06) if page.scanned else 0.0)
 
     # main lines and corner treatments
     mains: list[MainLine] = []
@@ -683,6 +870,9 @@ def section_to_part(
                 d = np.abs(np.subtract(p[2], p[1]))
                 pending = Corner("chamfer", measured=float(min(d)) if abs(d[0] - d[1]) < 0.2 * L else L / math.sqrt(2))
                 continue
+            if page.scanned and o == "slanted" and square_corner and L * scale < 0.8 and min(leg) > 0.5 * max(leg):
+                pending = Corner("fillet", measured=float(max(leg)))  # a tiny rounded corner that was traced crooked
+                continue
             if mains:
                 treat_after.append(pending)
             pending = Corner("sharp")
@@ -693,6 +883,8 @@ def section_to_part(
     treat_after.append(pending)  # between last and first
     if len(mains) < 3:
         raise SectionError("Section profile has fewer than three main sides.")
+    if page.scanned:
+        mains, treat_after = _close_corners(mains, treat_after)
     # Merge consecutive mains with the same orientation and level (split by noding).
     merged_m, merged_t = [mains[0]], []
     for m, t in zip(mains[1:], treat_after[:-1], strict=True):
@@ -756,6 +948,11 @@ def section_to_part(
     else:
         tol_bind = lambda v: max(0.06, 4 * accuracy, 0.002 * v) if accuracy < 0.05 else loose(v)  # noqa: E731
         info.append(f"View drawn to within ~{accuracy:.3f} mm of its dimensions (median of {len(errs)}).")
+
+    def drawn_inside(pd, size) -> bool:
+        """Drawn anywhere between its own limits, as with 50.0/49.5 drawn at 50."""
+        return page.scanned and pd.is_limit_pair and pd.lower - 0.1 <= size <= pd.upper + 0.1
+
     eqs_z: list[tuple[dict[int, float], float, float]] = []  # (coeffs, rhs, weight)
     eqs_r: list[tuple[dict[int, float], float, float]] = []
     HARD = 1e4
@@ -771,7 +968,7 @@ def section_to_part(
         if pd.kind == DimKind.DIAMETER:
             r = pd.value / 2
             j = int(np.argmin(np.abs(rm - r))) if len(rm) else -1
-            if j >= 0 and abs(rm[j] - r) < tol_bind(r) and j not in r_taken:
+            if j >= 0 and (abs(rm[j] - r) < tol_bind(r) or drawn_inside(pd, 2 * rm[j])) and j not in r_taken:
                 if pd.is_reference:
                     used[k] = f"checks Ø of r-level {rm[j]:.3f}"
                     on_level[k] = (j, True)
@@ -801,7 +998,7 @@ def section_to_part(
         cands += [(i, -1, abs(zm[i] - z_mid)) for i in range(len(zm))]  # to the mid plane
         for i, j, meas in cands:
             err = abs(meas - pd.value)
-            if err < tol_bind(pd.value) and (best is None or err < best[0]):
+            if (err < tol_bind(pd.value) or drawn_inside(pd, meas)) and (best is None or err < best[0]):
                 best = (err, i, j, meas)
         if best is None:
             continue
@@ -903,8 +1100,24 @@ def section_to_part(
                 out.append([t])
         return out
 
+    def scan_groups(kind, items, groups):
+        left = sorted(items, key=lambda t: t.measured)
+        out = []
+        order = [d.parsed for k, d in enumerate(dims) if d.parsed.kind == kind and k not in used and d.parsed.value]
+        for pd in sorted(order, key=lambda p: -p.value):
+            n = pd.multiplier  # some sheets count both halves of the section
+            runs = [left[i : i + m] for m in {n, n // 2} if m > 1 for i in range(len(left) - m + 1)]
+            runs = [g for g in runs if all(0.6 <= pd.value / t.measured <= 1.7 for t in g)]
+            if runs:
+                g = min(runs, key=lambda g: (-len(g), sum(abs(t.measured - pd.value) for t in g)))
+                out.append(g)
+                left = [t for t in left if not any(t is q for q in g)]
+        return out + groups_by_size(left)
+
     def apply_callouts(kind, items, what):
         groups = groups_by_size(items)
+        if page.scanned:  # tiny corners scatter more on a scan: the count printed with the callout groups them
+            groups = scan_groups(kind, items, groups)
         cands = [k for k, d in enumerate(dims) if d.parsed.kind == kind and k not in used and d.parsed.value]
         taken: set[int] = set()
         for k in sorted(cands, key=lambda k: -dims[k].confidence):
@@ -937,11 +1150,24 @@ def section_to_part(
                 notes.append(f"{d.raw}: callout count {pd.multiplier} vs {len(g)} {what}s of that size in the profile.")
             if pd.limit_kind and pd.chosen is None:
                 notes.append(f"{d.raw}: built at {pd.value:g} (the stated {pd.limit_kind} value). Please confirm.")
+            if page.scanned and kind == DimKind.CHAMFER and any(t.kind == "fillet" for t in g):
+                for t in g:
+                    t.kind = "chamfer"
             if kind == DimKind.RADIUS and abs(meas - pd.value) > 0.25 and pd.chosen is None:
                 notes.append(f"Fillets are drawn at about R{meas:.2f} but the callout says R{pd.value:g}; the callout was used.")
 
     apply_callouts(DimKind.RADIUS, fillets, "fillet")
-    apply_callouts(DimKind.CHAMFER, chams, "chamfer")
+    if not page.scanned:
+        apply_callouts(DimKind.CHAMFER, chams, "chamfer")
+    else:
+        # a cut smaller than the line is thick looks round on a scan (about 1.4 times its leg)
+        tiny = [t for t in fillets if t.size == 0 and t.measured * scale < 1.0]
+        for t in tiny:
+            t.measured /= 1.4
+        apply_callouts(DimKind.CHAMFER, chams + tiny, "chamfer")
+        for t in tiny:
+            if t.kind == "fillet":
+                t.measured *= 1.4
     unsized = [t for t in treat_after if t.kind != "sharp" and t.size == 0]
     for g in groups_by_size(unsized):
         for t in g:
