@@ -78,3 +78,20 @@ def test_convert_to_step_from_gui(qapp, tmp_path, monkeypatch):
     used = [win.dim_table.item(r, 6).text() for r in range(win.dim_table.rowCount()) if win.dim_table.item(r, 6)]
     assert any("cylinder r=20" in u for u in used)
     win.close()
+
+
+def test_material_is_remembered_and_changes_only_the_look(qapp, tmp_path, sample_pdf):
+    from PySide6.QtCore import QSettings
+
+    from app.widgets.model_view import ModelView
+
+    store = QSettings(str(tmp_path / "s.ini"), QSettings.IniFormat)
+    view = ModelView()
+    view.materialChanged.connect(lambda name: store.setValue("material", name))
+    assert view.material().plain
+    view.set_material("Walnut")
+    assert store.value("material") == "Walnut" and view.material().group == "Wood"
+    view.set_material("no such thing")
+    assert view.material().plain
+    group_rows = [view.material_box.itemText(i) for i in range(view.material_box.count())]
+    assert "Glass: Clear glass" in group_rows

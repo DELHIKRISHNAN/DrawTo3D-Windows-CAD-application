@@ -8,7 +8,7 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.6.0):**
+**Status (v0.7.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -63,6 +63,11 @@ cylinder comes from `Ø40.1/39.9`, built at the mid-band value 40.000.
 selected.
 
 ![Section cut with a fillet selected](docs/app_model_tab.png)
+
+**Material** gives the part the look of metal, wood, glass or plastic (14 to choose from). It is remembered
+for the next start. Only the picture changes: the shape, the STEP file and the weight stay the same.
+
+![Steel, brass, oak, walnut, glass and plastic](docs/app_materials.png)
 
 The same depth-correct VTK renderer makes the cut-away picture used in reports (`--png`):
 
@@ -231,6 +236,7 @@ core/validate      remeasure.py, compare_step.py   face measurement, mass, devia
 core/pipeline.py                                   drawing → STEP + report (GUI and CLI)
 app/                                               PySide6 GUI, background jobs, themes
    widgets/model_view.py                           interactive 3D view (pyvista/VTK), face picking
+   widgets/materials.py                            metal, wood, glass and plastic looks
 ```
 
 Logs go to `%APPDATA%\DrawTo3D\logs\drawto3d.log` (rotating). The app makes no network

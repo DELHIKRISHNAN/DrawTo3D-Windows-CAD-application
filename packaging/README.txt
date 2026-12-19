@@ -15,7 +15,7 @@ HOW TO USE
 2. Convert to STEP (Ctrl+E). A table shows the sizes the tolerances leave open:
    keep the suggested values or enter your own, confirm the unclear ones,
    then choose where to save the file.
-3. 3D Model tab: the part with its dimensions. Check tab: model compared with the drawing.
+3. 3D Model tab: the part with its dimensions. Material: metal, wood, glass or plastic look. Check tab: model compared with the drawing.
 A sample drawing is in _internal\samples\sample_flanged_bush.pdf
 
 WHAT IT CAN CONVERT

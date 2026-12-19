@@ -5,6 +5,7 @@
   that produced it, with their tolerance limits.
 - "Dimensions" draws the drawing's dimensions on the model like a CAD sketch (widths above,
   diameters to the right, radii / chamfers / angles to the left, profile in blue).
+- "Material" changes the look only (metal, wood, glass, plastic), never the solid or the STEP file.
 - "Section cut" shows a quarter cut-away; "Edges" toggles the B-rep edges.
 Rendering uses a real depth buffer (VTK), so what you see is the true shape.
 """
@@ -18,20 +19,23 @@ import numpy as np
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QHBoxLayout,
     QLabel,
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
 )
 
+from app.widgets import materials
+
 log = logging.getLogger(__name__)
 
-BODY = (0.74, 0.77, 0.81)
 CUT = (0.93, 0.55, 0.25)
 PICK = (0.10, 0.55, 0.95)
 
@@ -80,6 +84,7 @@ class _Model:
 
 class ModelView(QWidget):
     faceSelected = Signal(int)
+    materialChanged = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -94,6 +99,7 @@ class ModelView(QWidget):
         self._dims = None  # DimensionActors
         self._layout = None
         self._z_shift = 0.0
+        self._studio = None  # what shiny materials reflect
 
         bar = QHBoxLayout()
         self.reset_btn = QPushButton("3D view")
@@ -105,11 +111,22 @@ class ModelView(QWidget):
         self.edges_box = QCheckBox("Edges")
         self.edges_box.setChecked(True)
         self.clear_btn = QPushButton("Clear selection")
+        self.material_box = QComboBox()
+        self.material_box.setToolTip("How the model looks. The shape, the STEP file and the weight do not change.")
+        group = ""
+        for m in materials.MATERIALS.values():
+            if m.group != group:
+                group = m.group
+                self.material_box.insertSeparator(self.material_box.count())
+            self.material_box.addItem(f"{m.group}: {m.name}" if m.group else m.name, m.name)
+        bar.addWidget(QLabel("Material"))
+        bar.addWidget(self.material_box)
         for w in (self.reset_btn, self.side_btn, self.dims_box, self.cut_box, self.edges_box, self.clear_btn):
             bar.addWidget(w)
-        bar.addStretch(1)
         self.hint = QLabel("Click a surface to see its values.  Drag: rotate · Wheel: zoom · Shift+drag: pan")
-        bar.addWidget(self.hint)
+        self.hint.setToolTip(self.hint.text())
+        self.hint.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # never makes the window wider
+        bar.addWidget(self.hint, 1)
 
         self.view_holder = QWidget()
         vh = QVBoxLayout(self.view_holder)
@@ -119,6 +136,7 @@ class ModelView(QWidget):
         vh.addWidget(self.placeholder)
 
         self.features = QListWidget()
+        self.features.setFocusPolicy(Qt.ClickFocus)  # a list that is merely tabbed into selects its first row
         self.features.currentRowChanged.connect(self._on_list_row)
         self.info = QTextBrowser()
         self.info.setOpenExternalLinks(False)
@@ -144,6 +162,7 @@ class ModelView(QWidget):
         self.dims_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
         self.cut_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
         self.edges_box.toggled.connect(lambda _: self._rebuild_scene(keep_camera=True))
+        self.material_box.currentIndexChanged.connect(self._on_material)
         self.clear_btn.clicked.connect(lambda: self.select_face(None))
         self._set_enabled(False)
 
@@ -190,6 +209,17 @@ class ModelView(QWidget):
                 "3D view needs OpenGL (not available on this display). Feature values are listed on the right."
             )
         self.select_face(None)
+
+    def material(self) -> materials.Material:
+        return materials.get(self.material_box.currentData())
+
+    def set_material(self, name: str | None) -> None:
+        """Choose a look by name; an unknown name gives the standard one."""
+        self.material_box.setCurrentIndex(self.material_box.findData(materials.get(name).name))
+
+    def _on_material(self, _row: int) -> None:
+        self._rebuild_scene(keep_camera=True)
+        self.materialChanged.emit(self.material().name)
 
     def select_face(self, index: int | None) -> None:
         """Select a face of the shown model (full or cut) by index; None clears."""
@@ -262,7 +292,15 @@ class ModelView(QWidget):
 
     # ------------------------------------------------------------------ internals
     def _set_enabled(self, on: bool) -> None:
-        for w in (self.reset_btn, self.side_btn, self.dims_box, self.cut_box, self.edges_box, self.clear_btn):
+        for w in (
+            self.material_box,
+            self.reset_btn,
+            self.side_btn,
+            self.dims_box,
+            self.cut_box,
+            self.edges_box,
+            self.clear_btn,
+        ):
             w.setEnabled(on)
 
     def _infos(self):
@@ -338,20 +376,24 @@ class ModelView(QWidget):
         cam = self.plotter.camera_position if keep_camera else None
         self.plotter.clear_actors()
         self._dims = None
-        colors = np.array([CUT if fi.kind == "section" else BODY for fi in model.infos])
-        rgb = (colors[model.mesh.cell_data["face_id"]] * 255).astype(np.uint8)
+        look = self.material()
+        if self._studio is None and not look.plain:
+            self._studio = materials.studio_texture()
+        materials.light_scene(self.plotter, look, self._studio)
+        colors = np.array([materials.shown_color(look, CUT if fi.kind == "section" else look.color) for fi in model.infos])
+        rgb = colors[model.mesh.cell_data["face_id"]]
         model.mesh.cell_data["rgb"] = rgb
         self._actors["body"] = self.plotter.add_mesh(
             model.mesh,
             scalars="rgb",
             rgb=True,
             smooth_shading=True,
-            specular=0.15,
-            ambient=0.38,
-            diffuse=0.7,
             pickable=True,
             name="body",
+            **materials.mesh_options(look),
         )
+        x0, x1, y0, y1, *_ = model.mesh.bounds
+        materials.add_grain(self._actors["body"], model.mesh, look, max(x1 - x0, y1 - y0) / 2)
         if self.edges_box.isChecked() and model.edges is not None:
             self._actors["edges"] = self.plotter.add_mesh(
                 model.edges, color="#2b3440", line_width=1.6, pickable=False, name="edges"
@@ -373,7 +415,13 @@ class ModelView(QWidget):
         if self._selected is not None:
             fm = self._model().face_mesh(self._selected)
             if fm.n_cells:
-                self.plotter.add_mesh(fm, color=PICK, smooth_shading=True, pickable=False, name="pick", opacity=0.95)
+                glow = {} if self.material().plain else dict(ambient=0.45, diffuse=1.0)  # the lamps are dimmed then
+                shown = self.plotter.add_mesh(
+                    fm, color=PICK, smooth_shading=True, pickable=False, name="pick", opacity=0.95, **glow
+                )
+                m = shown.GetMapper()  # it lies exactly on the body: draw it a touch nearer, or the two mix in streaks
+                m.SetResolveCoincidentTopologyToPolygonOffset()
+                m.SetRelativeCoincidentTopologyPolygonOffsetParameters(-4.0, -4.0)
         self.plotter.render()
 
     def _on_press(self, obj, _event) -> None:

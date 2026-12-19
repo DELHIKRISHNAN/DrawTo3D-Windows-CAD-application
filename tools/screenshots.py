@@ -50,6 +50,27 @@ def _with_dialog(app: QApplication, w: MainWindow, title: str, text: str):
     return shot
 
 
+def materials_picture(app, view, file: Path) -> None:
+    """One look of each kind side by side."""
+    from PIL import Image
+
+    before = view.material().name
+    view.dims_box.setChecked(False)
+    view.select_face(None)
+    tiles = []
+    for name in ("Polished steel", "Brass", "Oak", "Walnut", "Clear glass", "Red plastic"):
+        view.set_material(name)
+        view.reset_camera()
+        app.processEvents()
+        tiles.append(Image.fromarray(view.plotter.screenshot(None, return_img=True)).resize((480, 330)))
+    sheet = Image.new("RGB", (3 * 480, 2 * 330))
+    for i, t in enumerate(tiles):
+        sheet.paste(t, (i % 3 * 480, i // 3 * 330))
+    sheet.save(file)
+    view.set_material(before)
+    view.dims_box.setChecked(True)
+
+
 def main() -> None:
     from PySide6.QtWidgets import QMessageBox
 
@@ -105,6 +126,7 @@ def main() -> None:
     mv.select_face(cyl)
     app.processEvents()
     w.grab().save(str(out / "app_model_pick.png"))
+    materials_picture(app, mv, out / "app_materials.png")
     solid = w.last_conversion.solid
     w.close()
 

@@ -40,7 +40,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
 PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
 OPEN_FILTER = (
     f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
@@ -99,6 +99,8 @@ class MainWindow(QMainWindow):
         from app.widgets.model_view import ModelView
 
         self.model_view = ModelView()
+        self.model_view.set_material(self.settings.value("material"))
+        self.model_view.materialChanged.connect(lambda name: self.settings.setValue("material", name))
         self.tabs.addTab(self.model_view, "3D Model")
         from app.widgets.check_view import CheckView
 

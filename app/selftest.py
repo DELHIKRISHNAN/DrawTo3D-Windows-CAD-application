@@ -45,6 +45,21 @@ def _scan_works(out: Path) -> str:
     return "ok" if abs(b / a - 1) < 0.005 else f"volume off by {100 * (b / a - 1):.2f} %"
 
 
+def _materials_shown(app, view) -> int:
+    """Number of looks the 3D view can really draw (all pictures must differ)."""
+    from app.widgets.materials import MATERIALS
+
+    before, seen = view.material().name, set()
+    view.blockSignals(True)  # do not store the choice
+    for name in MATERIALS:
+        view.set_material(name)
+        app.processEvents()
+        seen.add(view.plotter.screenshot(None, return_img=True).tobytes())
+    view.set_material(before)
+    view.blockSignals(False)
+    return len(seen)
+
+
 def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     from PySide6.QtWidgets import QMessageBox
 
@@ -82,6 +97,7 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
         )
         if view.plotter is not None:
             view.plotter.screenshot(str(out / "selftest_3d.png"))
+            result["materials"] = _materials_shown(app, view)
         win.grab().save(str(out / "selftest_window.png"))
         result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"] and result["linked_widths"]
         result["ok"] = result["ok"] and not result["scan"].startswith("volume")
