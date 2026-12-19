@@ -50,6 +50,26 @@ def _with_dialog(app: QApplication, w: MainWindow, title: str, text: str):
     return shot
 
 
+def _realistic_pictures(view, file: Path) -> None:
+    import tempfile
+
+    from PIL import Image
+
+    from core.export.blender import own_api, render_picture
+    from core.materials import get
+
+    if own_api() is None:
+        return
+    sheet = Image.new("RGB", (3 * 480, 2 * 300))
+    shape, look = view.picture_input()
+    with tempfile.TemporaryDirectory() as tmp:
+        for i, name in enumerate(("Polished steel", "Brass", "Copper", "Walnut", "Clear glass", "Red plastic")):
+            made = render_picture(own_api(), shape, get(name), look, Path(tmp) / f"{i}.png", (960, 600))
+            with Image.open(made) as p:
+                sheet.paste(p.convert("RGB").resize((480, 300)), (i % 3 * 480, i // 3 * 300))
+    sheet.save(file)
+
+
 def materials_picture(app, view, file: Path) -> None:
     """One look of each kind side by side."""
     from PIL import Image
@@ -67,6 +87,7 @@ def materials_picture(app, view, file: Path) -> None:
     for i, t in enumerate(tiles):
         sheet.paste(t, (i % 3 * 480, i // 3 * 330))
     sheet.save(file)
+    _realistic_pictures(view, file.with_name("app_pictures.png"))
     view.set_material(before)
     view.dims_box.setChecked(True)
 

@@ -4,15 +4,7 @@ import pytest
 
 pytest.importorskip("PySide6")
 
-from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
-
-
-@pytest.fixture(scope="module")
-def qapp():
-    app = QApplication.instance() or QApplication([])
-    QCoreApplication.setOrganizationName("DrawTo3D-tests")
-    yield app
+from PySide6.QtCore import QEventLoop, QTimer  # noqa: E402
 
 
 def test_main_window_loads_pdf_in_background(qapp, sample_pdf):

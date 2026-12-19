@@ -6,6 +6,7 @@ Deterministic: the same recipe always gives the same solid.
 from __future__ import annotations
 
 import logging
+import math
 
 import cadquery as cq
 
@@ -19,6 +20,37 @@ class BuildError(RuntimeError):
 
 
 def build_revolved(part: RevolvedPart) -> cq.Solid:
+    if part.cuts:
+        return _cut(build_revolved(part.model_copy(update={"cuts": []})), part)
+    if part.bore is None:
+        return _revolve(part)
+    solids = _revolve(part).cut(build_bore(part)).Solids()
+    if len(solids) != 1 or not solids[0].isValid():
+        raise BuildError("The off-centre bore does not leave one valid body.")
+    return solids[0]
+
+
+def _cut(solid: cq.Solid, part: RevolvedPart) -> cq.Solid:
+    z0, z1 = (f(s.start[0] for s in part.segments) for f in (min, max))
+    length, over = z1 - z0, 1.0
+    for c in part.cuts:
+        a, b = c.start, c.start + c.depth if c.depth else length
+        a, b = (a - over if a < 1e-6 else a), (b + over if b > length - 1e-6 else b)  # cut clean through an end face
+        a, b = (z0 + a, z0 + b) if c.end == "left" else (z1 - b, z1 - a)
+        wp = cq.Workplane("XY", origin=(c.x, c.y, a))
+        wp = wp.circle(c.size / 2) if c.shape == "round" else wp.polygon(6, c.size / math.cos(math.pi / 6))
+        solid = solid.cut(wp.extrude(b - a).val())
+    solids = solid.clean().Solids()
+    if len(solids) != 1 or not solids[0].isValid():
+        raise BuildError("The holes cut the part into pieces." if len(solids) > 1 else "The holes leave no valid body.")
+    return solids[0]
+
+
+def build_bore(part: RevolvedPart) -> cq.Solid:
+    return _revolve(part.bore).translate(cq.Vector(part.bore_offset, 0, 0))
+
+
+def _revolve(part: RevolvedPart) -> cq.Solid:
     segs = part.segments
     if len(segs) < 3:
         raise BuildError("A revolved profile needs at least three sides.")

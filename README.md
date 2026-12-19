@@ -8,10 +8,21 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.7.0):**
+**Status (v0.12.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
+- Different drawing styles: the section view is found by its hatching, line widths or label, at any common scale, with
+  the axis across or upright, with sideways lettering, and on sheets lying on their side.
+- Sleeves with an **off-centre bore** are built when the sheet prints the distance of the two axes.
+- A model that fits too few of the printed Ø sizes is never passed as good; the check says so.
+- When the sizes of a sheet cannot be read, the app measures the section, looks for the printed numbers that agree, and
+  asks you to confirm or correct each size. Correct one, and the others follow in proportion.
+- When no section can be used, a form beside the drawing lets you **enter the part by hand**: steps outside and inside,
+  an off-centre bore, round and hexagonal holes, rounded or bevelled rims. The app measures the round views and their
+  section and fills the form in; it says for each size where it comes from. Such a model is always marked as not compared with the drawing.
+- Not read reliably: assemblies, prismatic parts, shafts drawn without a section view, and drawings pasted into a PDF as a
+  small picture. These lead to the questions or the form above; the app does not guess.
 - Scanned drawings (picture PDFs, PNG, JPG, TIF, BMP) are read on your computer, see
   [Scanned drawings](#scanned-drawings).
 - Prismatic parts and AI-assist are still to come.
@@ -65,9 +76,23 @@ selected.
 ![Section cut with a fillet selected](docs/app_model_tab.png)
 
 **Material** gives the part the look of metal, wood, glass or plastic (14 to choose from). It is remembered
-for the next start. Only the picture changes: the shape, the STEP file and the weight stay the same.
+for the next start. The STEP file gets its colour and transparency: choose the material before converting, or press
+**Save STEP…** afterwards. Reflections and wood grain are not part of the STEP format, so wood arrives in its
+average colour. The file also names a material with its density: the one the drawing states, or the chosen one
+if the drawing states none. Shape and weight never change. Command line: `--material Brass`.
 
 ![Steel, brass, oak, walnut, glass and plastic](docs/app_materials.png)
+
+**Realistic picture…** makes a photo-like image of the model, from the side and in the material shown, to save
+or copy. Blender's Python API makes it in the background, on this computer. The setup file brings it along; when
+you run from source, install it into a folder of its own (or have Blender installed):
+
+```
+python -m venv .blender
+.blender\Scripts\python -m pip install bpy==4.5.18
+```
+
+![The same part in six materials, made by Blender](docs/app_pictures.png)
 
 The same depth-correct VTK renderer makes the cut-away picture used in reports (`--png`):
 
@@ -230,7 +255,8 @@ core/analysis      titleblock.py                   title block, units, projectio
                    iso_wireframe.py                isometric wireframe → profile (fallback)
 core/models        recipe.py                       PartRecipe / RevolvedPart (reviewable JSON)
 core/builders      revolved.py                     CadQuery revolve + validity checks
-core/export        step.py, preview.py             STEP AP214, STL, cut-away PNG (VTK)
+core/materials.py                                  metals, woods, glasses, plastics: colour, density
+core/export        step.py, preview.py             STEP AP214 with colour and material, STL, cut-away PNG (VTK)
 core/validate      remeasure.py, compare_step.py   face measurement, mass, deviation vs reference
                    face_info.py                    per-face values linked to drawing dimensions
 core/pipeline.py                                   drawing → STEP + report (GUI and CLI)

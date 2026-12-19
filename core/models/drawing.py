@@ -78,6 +78,7 @@ class Page(BaseModel):
     segments: list[Segment] = Field(default_factory=list)
     texts: list[TextSpan] = Field(default_factory=list)
     source_dimensions: list[SourceDimension] = Field(default_factory=list)
+    rotation: int = 0  # quarter turns (degrees) at which the PDF page is upright
     scanned: bool = False  # lines and text were recovered from a picture
 
 

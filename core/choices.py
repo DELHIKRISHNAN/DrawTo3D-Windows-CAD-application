@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -20,6 +21,7 @@ from core.chain import Chain, ChainConflict
 from core.models.dimension import DimKind
 
 log = logging.getLogger(__name__)
+MEASURED = "measured on the drawing"  # how a size starts that was taken from the outline
 EPS = 1e-9
 CLEARLY_OFF = 0.25  # mm between a radius/chamfer callout and its drawn size
 
@@ -39,6 +41,7 @@ class Question:
     why: str
     must_confirm: bool = False
     options: list[tuple[str, float]] = field(default_factory=list)  # quick choices
+    measured: float | None = None  # taken from the outline because the sheet could not be read
 
     @property
     def allowed(self) -> str:
@@ -163,6 +166,7 @@ class OpenSizes(list):
 
     def __init__(self, items: list[Question], section=None) -> None:
         super().__init__(items)
+        self.section = section
         self.chain: Chain | None = getattr(section, "chain", None)
         self._key, self._limits, self._value, self._name = {}, {}, {}, {}
         if self.chain:
@@ -197,7 +201,13 @@ def questions(section) -> OpenSizes:
 
     keys = keys_of(section.dims)
     out = []
-    for k in sorted({a.index for a in section.annotations if not a.reference and a.index >= 0}):
+    for k in sorted(
+        {
+            a.index
+            for a in [*section.annotations, *(section.bore.annotations if getattr(section, "bore", None) else [])]
+            if not a.reference and a.index >= 0
+        }
+    ):
         d = section.dims[k]
         pd = d.parsed
         lo, hi = allowed_range(pd)
@@ -231,6 +241,10 @@ def questions(section) -> OpenSizes:
                 opts.append(("As drawn", size))
         if pd.unclear:
             why = f"Hard to read on the scan ({pd.unclear}). Compare with the sheet"
+        size = re.match(rf"{MEASURED} as ([\d.]+)", pd.unclear or "")
+        if size:
+            why = pd.unclear[0].upper() + pd.unclear[1:]
+            opts = [(n if n != "Printed" else "Suggested", v) for n, v in opts]
         out.append(
             Question(
                 key=keys[k],
@@ -242,6 +256,7 @@ def questions(section) -> OpenSizes:
                 why=why,
                 must_confirm=bool(pd.limit_kind) or bool(mismatch) or bool(pd.unclear),
                 options=opts,
+                measured=float(size.group(1)) if size else None,
             )
         )
     return OpenSizes(sorted(out, key=lambda q: not q.must_confirm), section)  # stable: sheet order within each part

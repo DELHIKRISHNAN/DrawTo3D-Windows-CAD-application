@@ -1,6 +1,7 @@
 """Pack dist/DrawTo3D into a zip and one setup file people can double-click.
 
     python -m PyInstaller -y --distpath dist --workpath build packaging/drawto3d.spec
+    python packaging/add_blender.py
     python packaging/make_setup.py [--zip existing.zip]
 
 The setup program is compiled with the C# compiler that is part of Windows.
@@ -23,6 +24,8 @@ DIST, HERE = ROOT / "dist", ROOT / "packaging" / "installer"
 
 def make_zip(out: Path) -> None:
     app = DIST / "DrawTo3D"
+    if not (app / "_internal" / "blender" / "Python-LICENSE.txt").is_file():
+        raise SystemExit("Run packaging/add_blender.py first: the app has no Blender in it.")
     shutil.copy(ROOT / "packaging" / "README.txt", app / "README.txt")
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for p in sorted(app.rglob("*")):

@@ -49,6 +49,18 @@ class ScaleReference(BaseModel):
     user_confirmed: bool = False
 
 
+class Cut(BaseModel):
+    """A straight hole or pocket along the axis, beside it or on it."""
+
+    shape: Literal["round", "hexagon"] = "round"
+    size: float  # Ø, or width across flats
+    x: float = 0.0
+    y: float = 0.0
+    end: Literal["left", "right"] = "left"  # the end it is measured from
+    start: float = 0.0  # distance from that end
+    depth: float = 0.0  # 0 = through
+
+
 class RevolvedPart(BaseModel):
     """Family A: profile revolved 360° about the Z axis."""
 
@@ -58,6 +70,9 @@ class RevolvedPart(BaseModel):
     source: str = ""  # e.g. "isometric wireframe"
     notes: list[str] = Field(default_factory=list)  # things the user must review
     info: list[str] = Field(default_factory=list)  # how the profile was derived (no action needed)
+    bore: RevolvedPart | None = None  # a bore with an axis of its own, cut out of the body
+    bore_offset: float = 0.0  # distance of the two axes
+    cuts: list[Cut] = Field(default_factory=list)
 
 
 class PartRecipe(BaseModel):

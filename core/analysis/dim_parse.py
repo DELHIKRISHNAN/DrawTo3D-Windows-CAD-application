@@ -353,6 +353,45 @@ def _finish(page: Page, pd: ParsedDim, bb, size: float) -> ParsedDim | None:
 def collect_dimensions(
     page: Page, exclude_boxes: list[tuple[float, float, float, float]] | None = None, margin: float = 15.0
 ) -> list[DimCandidate]:
+    """All dimensions of a sheet.  Sideways text is read with the sheet turned, so stacked tolerances and
+    signs drawn as lines (Ø, ±, °) are found there just as in upright text."""
+    up = [t for t in page.texts if abs(t.angle - 90) < 1]
+    down = [t for t in page.texts if abs(t.angle + 90) < 1]
+    if not up and not down:
+        return _collect(page, exclude_boxes, margin)
+    turned = {id(t) for t in up + down}
+    out = _collect(page.model_copy(update={"texts": [t for t in page.texts if id(t) not in turned]}), exclude_boxes, margin)
+    W, H = page.width_mm, page.height_mm
+    for texts, go, back in (
+        (up, lambda x, y: (H - y, x), lambda x, y: (y, H - x)),
+        (down, lambda x, y: (y, W - x), lambda x, y: (W - y, x)),
+    ):
+        if not any(re.search(r"\d", t.text) for t in texts):
+            continue
+
+        def box(bb, f):
+            (xa, ya), (xb, yb) = f(bb[0], bb[1]), f(bb[2], bb[3])
+            return min(xa, xb), min(ya, yb), max(xa, xb), max(ya, yb)
+
+        spans = [t.model_copy(update={"bbox": box(t.bbox, go), "origin": go(*t.origin), "angle": 0.0}) for t in texts]
+        original = {id(s): t for s, t in zip(spans, texts, strict=True)}
+        near = [box((b[0] - 12, b[1] - 12, b[2] + 12, b[3] + 12), lambda x, y: (x, y)) for b in (t.bbox for t in texts)]
+        segs = []
+        for s in page.segments:
+            x0, x1 = min(p[0] for p in s.points), max(p[0] for p in s.points)
+            y0, y1 = min(p[1] for p in s.points), max(p[1] for p in s.points)
+            if any(x0 <= n[2] and x1 >= n[0] and y0 <= n[3] and y1 >= n[1] for n in near):
+                segs.append(s.model_copy(update={"points": [go(*p) for p in s.points]}))
+        side = page.model_copy(update={"texts": spans, "segments": segs, "width_mm": H, "height_mm": W})
+        for d in _collect(side, [box(b, go) for b in exclude_boxes or []], margin):
+            d.bbox, d.spans = box(d.bbox, back), [original.get(id(s), s) for s in d.spans]
+            out.append(d)
+    return out
+
+
+def _collect(
+    page: Page, exclude_boxes: list[tuple[float, float, float, float]] | None = None, margin: float = 15.0
+) -> list[DimCandidate]:
     exclude_boxes = exclude_boxes or []
 
     def excluded(bb) -> bool:

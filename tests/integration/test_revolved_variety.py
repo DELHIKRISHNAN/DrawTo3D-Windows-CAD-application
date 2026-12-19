@@ -58,5 +58,5 @@ def test_flat_plate_is_refused(tmp_path):
         page.insert_text(_p(x, y), t, fontsize=3.5 * MM, fontname="helv")
     pdf = tmp_path / "plate.pdf"
     doc.save(str(pdf))
-    with pytest.raises(RuntimeError, match="does not look like the section of a revolved part"):
+    with pytest.raises(RuntimeError, match="could not read this drawing by itself"):
         convert(str(pdf))

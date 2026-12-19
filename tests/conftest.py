@@ -19,3 +19,14 @@ def sample_pdf(tmp_path_factory) -> Path:
 @pytest.fixture(scope="session")
 def sample_dxf(tmp_path_factory) -> Path:
     return make_sample_dxf(tmp_path_factory.mktemp("dxf") / "sample_bush.dxf")
+
+
+@pytest.fixture(scope="module")
+def qapp():
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QCoreApplication
+    from PySide6.QtWidgets import QApplication
+
+    app = QApplication.instance() or QApplication([])
+    QCoreApplication.setOrganizationName("DrawTo3D-tests")
+    yield app

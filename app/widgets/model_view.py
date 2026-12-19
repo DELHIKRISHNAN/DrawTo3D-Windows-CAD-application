@@ -5,7 +5,7 @@
   that produced it, with their tolerance limits.
 - "Dimensions" draws the drawing's dimensions on the model like a CAD sketch (widths above,
   diameters to the right, radii / chamfers / angles to the left, profile in blue).
-- "Material" changes the look only (metal, wood, glass, plastic), never the solid or the STEP file.
+- "Material" gives the part a look (metal, wood, glass, plastic); "Save STEP" puts it into the file.
 - "Section cut" shows a quarter cut-away; "Edges" toggles the B-rep edges.
 Rendering uses a real depth buffer (VTK), so what you see is the true shape.
 """
@@ -85,6 +85,8 @@ class _Model:
 class ModelView(QWidget):
     faceSelected = Signal(int)
     materialChanged = Signal(str)
+    saveRequested = Signal()
+    pictureRequested = Signal()
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -112,15 +114,28 @@ class ModelView(QWidget):
         self.edges_box.setChecked(True)
         self.clear_btn = QPushButton("Clear selection")
         self.material_box = QComboBox()
-        self.material_box.setToolTip("How the model looks. The shape, the STEP file and the weight do not change.")
+        self.material_box.setToolTip(
+            "Look of the part. Save STEP puts its colour and transparency into the STEP file.\nShape and weight do not change."
+        )
         group = ""
         for m in materials.MATERIALS.values():
             if m.group != group:
                 group = m.group
                 self.material_box.insertSeparator(self.material_box.count())
             self.material_box.addItem(f"{m.group}: {m.name}" if m.group else m.name, m.name)
+        self.save_btn = QPushButton("Save STEP…")
+        self.save_btn.setToolTip("Save the STEP file with the material chosen here")
+        self.save_btn.clicked.connect(lambda: self.saveRequested.emit())
         bar.addWidget(QLabel("Material"))
         bar.addWidget(self.material_box)
+        bar.addWidget(self.save_btn)
+        self.picture_btn = QPushButton("Realistic picture…")
+        self.picture_btn.setToolTip(
+            "A photo-like picture from this side, in this material.\n"
+            "Made by Blender on this computer; takes from some seconds to a few minutes."
+        )
+        self.picture_btn.clicked.connect(lambda: self.pictureRequested.emit())
+        bar.addWidget(self.picture_btn)
         for w in (self.reset_btn, self.side_btn, self.dims_box, self.cut_box, self.edges_box, self.clear_btn):
             bar.addWidget(w)
         self.hint = QLabel("Click a surface to see its values.  Drag: rotate · Wheel: zoom · Shift+drag: pan")
@@ -217,6 +232,20 @@ class ModelView(QWidget):
         """Choose a look by name; an unknown name gives the standard one."""
         self.material_box.setCurrentIndex(self.material_box.findData(materials.get(name).name))
 
+    def picture_input(self) -> tuple[tuple, tuple]:
+        """What the realistic picture shows: ((points, triangles, normals), (direction, up)), as in the view now."""
+        mesh = self._model().mesh
+        shape = (
+            np.array(mesh.points, float),
+            np.array(mesh.faces).reshape(-1, 4)[:, 1:],
+            np.array(mesh.point_data["Normals"], float),
+        )
+        if self.plotter is None:
+            return shape, ((0.28, 0.75, 0.6), (1.0, 0.0, 0.0))
+        cam = self.plotter.camera
+        direction = np.array(cam.GetPosition()) - np.array(cam.GetFocalPoint())
+        return shape, (tuple(direction / np.linalg.norm(direction)), tuple(cam.GetViewUp()))
+
     def _on_material(self, _row: int) -> None:
         self._rebuild_scene(keep_camera=True)
         self.materialChanged.emit(self.material().name)
@@ -294,6 +323,8 @@ class ModelView(QWidget):
     def _set_enabled(self, on: bool) -> None:
         for w in (
             self.material_box,
+            self.save_btn,
+            self.picture_btn,
             self.reset_btn,
             self.side_btn,
             self.dims_box,

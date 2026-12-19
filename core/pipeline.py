@@ -32,6 +32,16 @@ class ConversionResult:
     preview_png: Path | None = None
     section: object = None  # SectionResult the model was built from (for verification)
     verification: dict | None = None  # strict check of the model against its drawing
+    product_name: str = ""
+    look: object = None  # core.materials.Material the STEP file was written with
+
+    def save_step(self, path: str | Path, look=None) -> Path:
+        """Write the STEP file, coloured as ``look``; the material the drawing states goes in as well."""
+        from core.export.step import export_step
+
+        self.step_path = export_step(self.solid, path, self.product_name, look, self.recipe.material)
+        self.look = look
+        return self.step_path
 
     def report(self) -> dict:
         from core.validate.drawing_check import public
@@ -41,6 +51,7 @@ class ConversionResult:
             "source": self.recipe.source_drawing,
             "family": self.recipe.family.value,
             "material": self.recipe.material,
+            "appearance": getattr(self.look, "name", None),
             "step": str(self.step_path) if self.step_path else None,
             "timings_s": {k: round(v, 3) for k, v in self.timings.items()},
             "checks": self.checks,
@@ -53,6 +64,59 @@ class ConversionResult:
         }
 
 
+class NotReadable(RuntimeError):
+    """The sheet gives no part by itself; the user can enter it by hand."""
+
+
+def _passes(sec, tb, page) -> bool:
+    """Can this reading of the sheet be built, and does the result agree with the drawing?"""
+    from core.builders.revolved import build_revolved
+    from core.validate.drawing_check import verify
+    from core.validate.remeasure import mass_kg
+
+    recipe = PartRecipe(family=PartFamily.REVOLVED, title_block=tb, revolved=sec.part, material=tb.material if tb else None)
+    try:
+        solid = build_revolved(sec.part)
+        checks = {"mass_kg": mass_kg(solid, recipe.material or "")}
+        res = ConversionResult(recipe=recipe, solid=solid, timings={}, checks=checks, dimension_use=[], section=sec)
+        return verify(res, page)["verdict"] != "FAIL"
+    except Exception as exc:  # noqa: BLE001 - the CAD kernel raises many types; this reading is no good
+        log.debug("A reading of the sheet could not be built: %s", exc)
+        return False
+
+
+def suggested_part(doc):
+    """What the round views and their section show (core.analysis.end_views.Suggestion), or None."""
+    from core.analysis.end_views import suggest
+    from core.models.drawing import Projection
+
+    tb = doc.title_block
+    scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
+    first = bool(tb) and tb.projection == Projection.FIRST_ANGLE
+    return suggest(doc.pages[0], scale, first) if doc.pages else None
+
+
+def propose_part(doc, progress=lambda p: None, cancelled=lambda: False):
+    """A start for the form in which the part is entered by hand: a Suggestion, or None."""
+    from core.analysis.end_views import Suggestion
+    from core.manual import InputError, check, steps_of
+
+    got = suggested_part(doc)
+    if got is not None and got.part.cuts:
+        return got
+    try:  # without holes beside the axis the section says more: it is also read on sheets printed at an odd scale
+        sec = read_section(doc)
+        part = steps_of(sec.part)
+        check(part) if part else None
+    except (RuntimeError, InputError) as exc:
+        log.debug("No steps from the section: %s", exc)
+        return got
+    if part is None:
+        return got
+    why = "measured on the section" if sec.measured or sec.doubt else "read from the section"
+    return Suggestion(part, [why] * len(part.outside), [why] * len(part.inside))
+
+
 def read_section(doc, values: dict[str, float] | None = None):
     """SectionResult of a loaded drawing, built at ``values`` where given (see core.choices)."""
     from core.analysis.section_profile import SectionError, section_to_part
@@ -60,12 +124,20 @@ def read_section(doc, values: dict[str, float] | None = None):
     tb = doc.title_block
     sheet_scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
     try:
-        return section_to_part(doc.pages[0], sheet_scale, values=values)
+        sec = section_to_part(doc.pages[0], sheet_scale, values=values, accept=lambda sec: _passes(sec, tb, doc.pages[0]))
+        if sec.measured and (seen := suggested_part(doc)) and seen.part.cuts:
+            raise NotReadable(
+                "The sizes on this sheet could not be read reliably, and the part has holes beside its axis. "
+                "The app measured the part on its views instead."
+            )
+        return sec
     except SectionError as exc:
-        raise RuntimeError(
-            f"{exc} Drawings without a dimensioned section view need the wireframe path, "
-            "which asks for a scale reference (overall Ø or length) in the GUI."
-        ) from exc
+        from core.importers.scan_file import PASTED
+
+        pasted = next((w for w in doc.import_warnings if w.startswith(PASTED)), None)
+        if pasted:
+            raise NotReadable(f"The app could not read this drawing by itself. {pasted}") from exc
+        raise NotReadable(f"The app could not read this drawing by itself. {exc}") from exc
 
 
 def convert(
@@ -75,9 +147,9 @@ def convert(
     progress=lambda p: None,
     cancelled=lambda: False,
     values: dict[str, float] | None = None,
+    look=None,
 ) -> ConversionResult:
     from core.builders.revolved import build_revolved
-    from core.export.step import export_step
     from core.importers import load_drawing
     from core.validate.remeasure import mass_kg, measure_faces
 
@@ -123,7 +195,13 @@ def convert(
         material=tb.material if tb else None,
     )
     t2 = time.perf_counter()
-    solid = build_revolved(part)
+    try:
+        solid = build_revolved(part)
+    except Exception as exc:
+        log.exception("The model could not be built")
+        raise NotReadable(
+            "The app could not read this drawing by itself: the outline found in the section view does not make a valid solid."
+        ) from exc
     t["build"] = time.perf_counter() - t2
     progress(65)
 
@@ -141,12 +219,12 @@ def convert(
     checks["fillet_radii"] = sorted({round(f.radius, 4) for f in faces if f.kind == "torus"})
 
     res = ConversionResult(recipe=recipe, solid=solid, timings=t, checks=checks, dimension_use=dim_use, section=sec)
+    res.product_name = (
+        " ".join(x for x in ((tb.drawing_number if tb else None), (tb.title if tb else None)) if x) or Path(drawing_path).stem
+    )
     if step_path:
         t3 = time.perf_counter()
-        name = (
-            " ".join(x for x in ((tb.drawing_number if tb else None), (tb.title if tb else None)) if x) or Path(drawing_path).stem
-        )
-        res.step_path = export_step(solid, step_path, name)
+        res.save_step(step_path, look)
         t["export"] = time.perf_counter() - t3
     progress(75)
     if cancelled():
@@ -187,9 +265,12 @@ def convert(
 
 
 def main(argv: list[str] | None = None) -> int:
+    from core.materials import MATERIALS
+
     ap = argparse.ArgumentParser(prog="drawto3d", description="Convert a 2D drawing into a STEP model.")
     ap.add_argument("drawing")
     ap.add_argument("-o", "--output", help="STEP file to write (default: next to the drawing)")
+    ap.add_argument("--material", choices=list(MATERIALS), help="look of the part: colour and transparency in the STEP file")
     ap.add_argument("--compare", help="reference STEP to compare against")
     ap.add_argument("--stl", help="also write an STL mesh")
     ap.add_argument("--png", help="also write a cut-away picture of the model")
@@ -225,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError:
                 ap.error(f"--set: {value!r} is not a number")
     try:
-        res = convert(a.drawing, out, a.compare, values=values)
+        res = convert(a.drawing, out, a.compare, values=values, look=MATERIALS.get(a.material))
     except Exception as exc:
         if a.set and isinstance(exc, ValueNotAllowed):
             ap.error(str(exc))

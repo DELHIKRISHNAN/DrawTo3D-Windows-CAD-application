@@ -37,7 +37,7 @@ VERDICT_TEXT = {
     "PASS": "PASSED: the model matches the drawing",
     "PASS WITH CHECKS": "PASSED, please check the points below",
     "FAIL": "FAILED: the model does not match the drawing",
-    "NOT CHECKED": "NOT CHECKED: the check could not run",
+    "NOT CHECKED": "NOT CHECKED: compare the model with the drawing yourself",
 }
 STATUS_TEXT = {"PASS": "OK", "CHECK": "Check", "FAIL": "Wrong", "UNVERIFIED": "Not checked"}
 
@@ -59,6 +59,13 @@ def reasons(v: dict) -> list[str]:
             "FAIL": "; nothing on the drawing explains this",
         }[p["status"]]
         out.append(f"Outline: largest difference from the drawn section {p['max_mm']:.3f} mm{why}.")
+    if v.get("doubt"):
+        out.append(v["doubt"])
+    if v.get("measured"):
+        out.append(
+            f"{v['measured']} sizes were measured on the drawing and confirmed by you, not read from it. This check cannot "
+            "tell whether they are the printed ones: compare the shape and every size with the sheet."
+        )
     n = v["dimension_summary"]
     text = f"Dimensions: {n['PASS']} are in the model exactly as printed or chosen, {n['FAIL']} outside their limits"
     if n.get("CHECK"):
@@ -104,7 +111,8 @@ def model_section(solid) -> list[np.ndarray]:
     for e in edges:
         n = max(8, int(e.Length() / 0.02))
         pts = np.array([e.positionAt(i / n).toTuple() for i in range(n + 1)])
-        if pts[:, 0].mean() <= 1e-9:
+        pts = pts[pts[:, 0] >= -1e-9]  # the end face of a solid part crosses the axis
+        if len(pts) < 2 or pts[:, 0].mean() <= 1e-9:
             continue  # the mirrored half
         out.append(np.c_[pts[:, 2], np.hypot(pts[:, 0], pts[:, 1])])
     return out
@@ -124,7 +132,7 @@ def profile_deviation(drawn_poly, solid, intended: float = 0.0) -> dict:
         return {"status": "UNVERIFIED", "reason": "no section to compare"}
     model_pts = np.vstack(lines)
     drawn_pts = _sample_ring(drawn_poly)
-    drawn_pts = drawn_pts[drawn_pts[:, 1] > 1e-6]  # the axis line of a solid part is not an outline
+    drawn_pts = drawn_pts[drawn_pts[:, 1] > 0.03]  # the axis line of a solid part is not an outline
     # the drawn view may sit at another z origin: align on the axial extents
     dz = (model_pts[:, 0].min() + model_pts[:, 0].max()) / 2 - (drawn_pts[:, 0].min() + drawn_pts[:, 0].max()) / 2
     drawn_pts = drawn_pts + np.array([dz, 0.0])
@@ -287,6 +295,45 @@ def stated_mass_kg(page) -> float | None:
 
 
 # ----------------------------------------------------------------------------- all
+def _check_sleeve(sec, solid) -> tuple[dict, list[dict]]:
+    """A body and its off-centre bore are each turned shapes: both are checked, and how they lie to each other."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+
+    from core.builders.revolved import build_revolved
+
+    body = build_revolved(sec.part.model_copy(update={"bore": None}))
+    bore = build_revolved(sec.part.bore)
+    profiles = [profile_deviation(s.drawn_profile, b, s.intended_shift) for s, b in ((sec, body), (sec.bore, bore))]
+    worst = max(profiles, key=lambda p: (("PASS", "CHECK", "UNVERIFIED", "FAIL").index(p["status"]), p.get("max_mm") or 0))
+    of_bore = {k: u for k, u in sec.used.items() if u.startswith("bore: ")}
+    used = {k: u for k, u in sec.used.items() if k not in of_bore and k != sec.offset_dim}
+    rows = check_dimensions(sec.dims, used, body, section=sec)
+    inner = check_dimensions(sec.dims, of_bore, bore, section=sec.bore)
+    rows = [b if b["drove"] else a for a, b in zip(rows, inner, strict=True)]
+    # the distance of the axes is measured on the finished solid
+    pd = sec.dims[sec.offset_dim].parsed
+    places = [BRepAdaptor_Surface(f.wrapped).Cylinder().Axis().Location() for f in solid.Faces() if f.geomType() == "CYLINDER"]
+    got = max((math.hypot(p.X(), p.Y()) for p in places), default=0.0)
+    ok = abs(got - pd.build) <= VALUE_TOL
+    rows = [r for r in rows if r["text"] != sec.dims[sec.offset_dim].raw or r["drove"]]
+    rows.append(
+        {
+            "text": sec.dims[sec.offset_dim].raw,
+            "kind": "linear",
+            "lower": pd.lower,
+            "upper": pd.upper,
+            "basis": "distance of the axes",
+            "drove": sec.used[sec.offset_dim],
+            "status": "PASS" if ok else "FAIL",
+            "measured": round(got, 4),
+            "printed": not pd.is_limit_pair,
+            "target": round(pd.build, 6),
+            "confirmed_by_user": pd.chosen is not None,
+        }
+    )
+    return worst, rows
+
+
 def verify(res, page=None) -> dict:
     """Strict check of a ConversionResult against its drawing.  Returns a JSON-able dict
     (plus private '_' keys holding arrays for plotting)."""
@@ -300,8 +347,11 @@ def verify(res, page=None) -> dict:
         "volume_mm3": round(solid.Volume(), 3),
     }
     sec = res.section
-    out["profile"] = profile_deviation(getattr(sec, "drawn_profile", None), solid, getattr(sec, "intended_shift", 0.0))
-    dims = check_dimensions(sec.dims if sec else [], sec.used if sec else {}, solid, section=sec)
+    if getattr(sec, "bore", None):
+        out["profile"], dims = _check_sleeve(sec, solid)
+    else:
+        out["profile"] = profile_deviation(getattr(sec, "drawn_profile", None), solid, getattr(sec, "intended_shift", 0.0))
+        dims = check_dimensions(sec.dims if sec else [], sec.used if sec else {}, solid, section=sec)
     out["dimensions"] = dims
     n = {s: sum(1 for r in dims if r["status"] == s) for s in ("PASS", "CHECK", "FAIL", "UNVERIFIED")}
     out["dimension_summary"] = n
@@ -317,11 +367,18 @@ def verify(res, page=None) -> dict:
         }
     else:
         out["mass"] = {"status": "UNVERIFIED", "model_kg": mass_model, "drawing_kg": stated}
-    fails = out["solid"]["status"] == "FAIL" or out["profile"]["status"] == "FAIL" or n["FAIL"] > 0
+    # Few printed diameters in the model: only a matching weight shows that the right view was read.
+    doubt = getattr(sec, "doubt", "")
+    if doubt and not (out["mass"]["status"] == "PASS" and out["profile"]["status"] != "FAIL"):
+        out["doubt"] = doubt
+    fails = "doubt" in out or out["solid"]["status"] == "FAIL" or out["profile"]["status"] == "FAIL" or n["FAIL"] > 0
     checks = [out["profile"]["status"]]
     if stated is not None:  # a sheet that states no weight is not a doubt about the model
         checks.append(out["mass"]["status"])
     if not n["PASS"] or n["CHECK"]:
+        checks.append("CHECK")
+    if getattr(sec, "measured", 0):  # the model was built from the outline, so agreeing with it proves little
+        out["measured"] = sec.measured
         checks.append("CHECK")
     out["verdict"] = "FAIL" if fails else ("PASS" if all(c == "PASS" for c in checks) else "PASS WITH CHECKS")
     return out

@@ -12,7 +12,7 @@ import math
 from collections import defaultdict
 
 import numpy as np
-from shapely.geometry import LineString, Point
+from shapely.geometry import LineString, Point, Polygon
 from shapely.ops import polygonize, unary_union
 from shapely.strtree import STRtree
 
@@ -21,7 +21,7 @@ from core.models.drawing import Page, Segment, SegmentKind
 MIN_HATCH = 8
 
 
-def hatch_lines(page: Page) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+def hatch_lines(page: Page, least: int = MIN_HATCH) -> list[tuple[tuple[float, float], tuple[float, float]]]:
     """Straight slanted strokes that belong to a family of parallel, evenly spaced lines."""
     fam = defaultdict(list)
     tilt, miss = (1.2, 0.16) if page.scanned else (0.6, 0.06)  # a scan is read to about a pixel
@@ -36,7 +36,7 @@ def hatch_lines(page: Page) -> list[tuple[tuple[float, float], tuple[float, floa
             fam[min((30, 45, 60, 120, 135, 150), key=lambda t: abs(ang - t)) if page.scanned else round(ang)].append((a, b))
     out = []
     for ang, lines in fam.items():
-        if len(lines) < MIN_HATCH:
+        if len(lines) < least:
             continue
         n = np.array([-math.sin(math.radians(ang)), math.cos(math.radians(ang))])
         mids = np.array([((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in lines])
@@ -100,6 +100,72 @@ def material_polygons(page: Page) -> list:
         mat = unary_union([faces[k] for k in hit]).buffer(0.005, join_style=2).buffer(-0.005, join_style=2)
         out.extend(g for g in getattr(mat, "geoms", [mat]) if g.area > 5)
     return out
+
+
+def outlined_materials(page: Page) -> list:
+    """Hatched regions bounded by the thicker strokes only, so extension lines and symbols do not cut them up."""
+    lines = hatch_lines(page, 4)
+    if len(lines) < 4:
+        return []
+    mids = [Point((a[0] + b[0]) / 2, (a[1] + b[1]) / 2) for a, b in lines]
+    P = np.array(lines).reshape(-1, 2)
+    (x0, y0), (x1, y1) = P.min(0) - 60, P.max(0) + 60
+    widths = sorted({round(s.width, 2) for s in page.segments})
+    hatching = {frozenset((tuple(a), tuple(b))) for a, b in lines}
+    out = []
+    for w in widths[:6]:
+        strokes = []
+        for s in page.segments:
+            if s.width < w - 0.011 or len(s.points) < 2 or frozenset(map(tuple, s.points)) in hatching:
+                continue
+            q = np.round(np.asarray(s.points, float), 2)
+            if q[:, 0].max() < x0 or q[:, 0].min() > x1 or q[:, 1].max() < y0 or q[:, 1].min() > y1:
+                continue
+            if len(np.unique(q, axis=0)) > 1:
+                strokes.append(LineString(q))
+        faces = [f for f in polygonize(unary_union(strokes)) if f.area > 0.05] if strokes else []
+        if not faces:
+            continue
+        tree = STRtree(faces)
+        n = np.zeros(len(faces), int)
+        for m in mids:
+            for k in tree.query(m, predicate="within"):
+                n[k] += 1
+        # hatched evenly: a region with one stray slanted stroke in it is not material
+        mat = unary_union([f for f, c in zip(faces, n, strict=True) if c]).buffer(0.01, join_style=2).buffer(-0.01, join_style=2)
+        out.extend(g for g in getattr(mat, "geoms", [mat]) if g.area > 20 and g.geom_type == "Polygon")
+    return out
+
+
+def scanned_materials(page: Page, reach: float = 0.6) -> list:
+    """Hatched regions of a scan, whose outline has small gaps: every stroke is made ``reach`` mm longer."""
+    lines = [LineString(q) for q in hatch_lines(page, 4)]
+    if len(lines) < 4:
+        return []
+    hatching = {frozenset((tuple(a), tuple(b))) for a, b in (ln.coords for ln in lines)}
+    area = unary_union(lines).buffer(25)
+    strokes = []
+    for s in page.segments:
+        q = np.asarray(s.points, float)
+        if len(q) < 2 or frozenset(map(tuple, s.points)) in hatching or math.dist(q[0], q[-1]) < 0.3:
+            continue
+        if not area.intersects(LineString(q)):
+            continue
+        for end, inner in ((0, 1), (-1, -2)):
+            d = q[end] - q[inner]
+            size = math.hypot(*d)
+            if size > 0.2:
+                q[end] = q[end] + d / size * min(reach, size)
+        strokes.append(LineString(np.round(q, 2)))
+    faces = [f for f in polygonize(unary_union(strokes)) if f.area > 0.1] if strokes else []
+    tree = STRtree(lines)
+    mat = []
+    for f in faces:
+        inside = sum(lines[k].intersection(f).length for k in tree.query(f))
+        if inside > max(0.4, 0.04 * f.area):  # strokes a few mm apart at most
+            mat.append(f)
+    whole = unary_union(mat).buffer(0.15, join_style=2).buffer(-0.3, join_style=2).buffer(0.15, join_style=2)
+    return [Polygon(g.exterior) for g in getattr(whole, "geoms", [whole]) if g.area > 10 and g.geom_type == "Polygon"]
 
 
 def _add_slivers(faces, tree, hit: set[int], largest: float = 1.0) -> None:

@@ -1,70 +1,38 @@
-"""Looks for the 3D view: metal, wood, glass, plastic.
+"""Draws the materials of ``core.materials`` in the 3D view.
 
-Appearance only: the solid, the STEP file and the weight do not change.  Everything is computed here
+Everything is computed here
 (a small studio made of soft lights to reflect, wood grain in a shader), no picture files are needed.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
 
-RGB = tuple[float, float, float]
+from core.materials import DEFAULT, MATERIALS, RGB, Material, get  # noqa: F401  (used by the view)
 
 
-@dataclass(frozen=True)
-class Material:
-    name: str
-    group: str
-    color: RGB
-    metallic: float = 0.0
-    roughness: float = 0.4
-    opacity: float = 1.0
-    wood: tuple[RGB, RGB] | None = None  # early wood, late wood (the dark rings)
-    plain: bool = False  # the neutral CAD look, without reflections
+def studio_picture(h: int = 256) -> np.ndarray:
+    """Surroundings to reflect, as an (h, 2h, 3) panorama: a photo studio with soft boxes, strip lights and black flags.
 
-
-DEFAULT = "Standard"
-MATERIALS = {
-    m.name: m
-    for m in (
-        Material(DEFAULT, "", (0.74, 0.77, 0.81), plain=True),
-        Material("Polished steel", "Metal", (0.80, 0.81, 0.83), 1.0, 0.16),
-        Material("Brushed aluminium", "Metal", (0.88, 0.89, 0.91), 1.0, 0.42),
-        Material("Brass", "Metal", (0.90, 0.70, 0.34), 1.0, 0.20),
-        Material("Copper", "Metal", (0.93, 0.55, 0.40), 1.0, 0.22),
-        Material("Black steel", "Metal", (0.36, 0.37, 0.40), 0.9, 0.32),
-        Material("Oak", "Wood", (1.0, 1.0, 1.0), 0.0, 0.55, wood=((0.80, 0.60, 0.38), (0.58, 0.38, 0.20))),
-        Material("Walnut", "Wood", (1.0, 1.0, 1.0), 0.0, 0.48, wood=((0.46, 0.29, 0.18), (0.24, 0.14, 0.085))),
-        Material("Clear glass", "Glass", (0.80, 0.90, 0.92), 0.0, 0.05, opacity=0.28),
-        Material("Blue glass", "Glass", (0.16, 0.42, 0.80), 0.0, 0.05, opacity=0.42),
-        Material("White plastic", "Plastic", (0.90, 0.90, 0.89), 0.0, 0.32),
-        Material("Black plastic", "Plastic", (0.17, 0.17, 0.18), 0.0, 0.34),
-        Material("Red plastic", "Plastic", (0.78, 0.07, 0.06), 0.0, 0.30),
-        Material("Blue plastic", "Plastic", (0.05, 0.22, 0.70), 0.0, 0.30),
-    )
-}
-
-
-def get(name: str | None) -> Material:
-    return MATERIALS.get(name or "", MATERIALS[DEFAULT])
-
-
-def studio_picture(h: int = 128) -> np.ndarray:
-    """Surroundings to reflect, as an (h, 2h, 3) panorama: a grey room with soft light panels."""
+    Metal has no colour of its own, it shows its surroundings: dark and bright places next to each other make it look real."""
     v, u = np.meshgrid((np.arange(h) + 0.5) / h, (np.arange(2 * h) + 0.5) / (2 * h), indexing="ij")
-    room = 0.22 + 0.50 * np.clip(v, 0, 1) ** 1.5  # darker floor, lighter ceiling (v = 1 is up)
+    turn = 2 * np.pi * u
+    room = 0.46 + 0.55 * np.clip((v - 0.25) / 0.75, 0, 1) ** 1.3  # darker floor, lighter ceiling (v = 1 is up)
+    room *= 1.0 + 0.28 * np.sin(turn + 0.6) + 0.22 * np.sin(2 * turn + 2.1) + 0.10 * np.sin(5 * turn)
 
-    def panel(u0, u1, v0, v1, power, soft=0.02):
+    def panel(u0, u1, v0, v1, power, soft=0.03):
         def edge(x, a, b):
-            return np.clip((x - a) / soft, 0, 1) * np.clip((b - x) / soft, 0, 1)
+            q = np.clip((x - a) / soft, 0, 1) * np.clip((b - x) / soft, 0, 1)
+            return q * q * (3 - 2 * q)
 
         return power * edge(u, u0, u1) * edge(v, v0, v1)
 
-    light = room + panel(0.05, 0.20, 0.45, 0.80, 2.6) + panel(0.34, 0.42, 0.30, 0.85, 1.8)
-    light += panel(0.55, 0.72, 0.50, 0.78, 2.4) + panel(0.84, 0.90, 0.25, 0.85, 1.6) + panel(0.0, 1.0, 0.90, 1.0, 1.6)
-    return np.repeat(0.62 * light[..., None], 3, axis=2).astype(np.float32) * np.array([1.0, 1.0, 1.02], np.float32)
+    light = room + panel(0.04, 0.22, 0.42, 0.82, 2.3, 0.05) + panel(0.33, 0.40, 0.25, 0.88, 1.9)
+    light += panel(0.53, 0.72, 0.48, 0.80, 2.0, 0.05) + panel(0.84, 0.89, 0.25, 0.88, 1.7) + panel(0.0, 1.0, 0.90, 1.02, 1.3)
+    for at in (0.27, 0.47, 0.78, 0.945):  # black flags give the dark lines along a polished edge
+        light *= 1 - 0.72 * np.exp(-(((u - at) / 0.016) ** 2))
+    tint = np.stack([1.02 - 0.05 * v, np.ones_like(v), 0.97 + 0.06 * v], axis=2)  # warm floor, cool ceiling
+    return (0.62 * light[..., None] * tint).astype(np.float32)
 
 
 def studio_texture():
@@ -85,6 +53,8 @@ def studio_texture():
 
 def shown_color(m: Material, color: RGB) -> np.ndarray:
     """0-255 colour for the renderer.  The realistic shading calculates with light, not with screen values."""
+    if m.reflect is not None and tuple(color) == tuple(m.color):
+        return np.round(255 * np.asarray(m.reflect)).astype(np.uint8)
     c = np.asarray(color, float)
     return np.round(255 * (c if m.plain else c**2.2)).astype(np.uint8)
 
@@ -154,8 +124,50 @@ float grainNoise(vec3 x) {
 """
 
 
+_MARKS = """
+in vec3 grainMC;
+in vec3 partX;
+in vec3 partY;
+in vec3 partZ;
+float markHash(float p) { p = fract(p * 0.1031); p *= p + 33.33; p *= p + p; return fract(p); }
+float markNoise(float x) {
+  float i = floor(x); float f = fract(x);
+  return mix(markHash(i), markHash(i + 1.0), f * f * (3.0 - 2.0 * f)); }
+float marks(float s) {  // marks finer than the picture fade out, so that nothing flickers when the part turns
+  float sum = 0.0;
+  float f = 95.0; float a = 0.30;
+  for (int i = 0; i < 4; i++) {
+    float w = fwidth(s * f);
+    sum += a * (markNoise(s * f + 17.0 * float(i)) - 0.5) * (1.0 - smoothstep(0.35, 0.9, w));
+    f *= 1.9; a *= 1.15;
+  }
+  return 2.0 * sum;
+}
+"""
+
+
+def groove_shader(m: Material, size: float) -> str:
+    """GLSL that tilts the surface as turning on a lathe does: rings on the faces, fine threads along the outside."""
+    return f"""
+  {{
+    float far = max(length(grainMC.xy), 1e-6);
+    vec3 outward = normalize(grainMC.x * partX + grainMC.y * partY);
+    vec3 axis = normalize(partZ);
+    vec3 n0 = normalVCVSOutput;
+    vec3 around = cross(axis, outward);
+    vec3 across = cross(around, n0);
+    if (length(across) > 0.2) {{
+      across = normalize(across);
+      float s = abs(dot(n0, axis)) > 0.5 ? far : grainMC.z;
+      normalVCVSOutput = normalize(n0 + {m.grooves:.4f} * marks(s / {size:.6f}) * across);
+    }}
+  }}
+"""
+
+
 def add_grain(actor, mesh, m: Material, size: float) -> None:
-    if m.wood is None:
+    """Wood grain, or the marks that turning leaves on metal."""
+    if m.wood is None and not m.grooves:
         return
     import vtk
 
@@ -167,7 +179,15 @@ def add_grain(actor, mesh, m: Material, size: float) -> None:
     mapper.SetVBOShiftScaleMethod(0)  # the shader needs true model coordinates
     vtk.vtkActor.SetMapper(actor, mapper)
     sp = actor.GetShaderProperty()
-    sp.AddVertexShaderReplacement("//VTK::PositionVC::Dec", True, "//VTK::PositionVC::Dec\nout vec3 grainMC;\n", False)
-    sp.AddVertexShaderReplacement("//VTK::PositionVC::Impl", True, "//VTK::PositionVC::Impl\n  grainMC = vertexMC.xyz;\n", False)
-    sp.AddFragmentShaderReplacement("//VTK::Color::Dec", True, "//VTK::Color::Dec\n" + _NOISE, False)
-    sp.AddFragmentShaderReplacement("//VTK::Color::Impl", True, "//VTK::Color::Impl\n" + grain_shader(m, size), False)
+    metal = m.wood is None
+    out = "out vec3 grainMC;\n" + ("out vec3 partX;\nout vec3 partY;\nout vec3 partZ;\n" if metal else "")
+    turn = "  partX = normalMatrix[0]; partY = normalMatrix[1]; partZ = normalMatrix[2];\n" if metal else ""
+    sp.AddVertexShaderReplacement("//VTK::PositionVC::Dec", True, "//VTK::PositionVC::Dec\n" + out, False)
+    sp.AddVertexShaderReplacement(
+        "//VTK::PositionVC::Impl", True, "//VTK::PositionVC::Impl\n  grainMC = vertexMC.xyz;\n" + turn, False
+    )
+    sp.AddFragmentShaderReplacement("//VTK::Color::Dec", True, "//VTK::Color::Dec\n" + (_MARKS if metal else _NOISE), False)
+    if metal:
+        sp.AddFragmentShaderReplacement("//VTK::Normal::Impl", True, "//VTK::Normal::Impl\n" + groove_shader(m, size), False)
+    else:
+        sp.AddFragmentShaderReplacement("//VTK::Color::Impl", True, "//VTK::Color::Impl\n" + grain_shader(m, size), False)

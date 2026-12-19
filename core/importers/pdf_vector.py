@@ -136,7 +136,12 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
             for p in page.get_drawings():
                 segments.extend(_segments_from_path(p, mat))
             texts = _texts_from_page(page, mat)
-            if scan_file.is_scan(page, len(segments)):
+            picture = scan_file.is_scan(page, len(segments))
+            if (picture or (not texts and len(segments) > 60)) and scan_file.turn_upright(page):
+                warnings.append(scan_file.TURNED)
+                mat = page.rotation_matrix
+                segments = [s for p in page.get_drawings() for s in _segments_from_path(p, mat)]
+            if picture:
                 got, more = scan_file.read_pdf_page(page, i, cancelled or (lambda: False))
                 pages.append(got)
                 warnings += more
@@ -146,6 +151,15 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
                 continue
             if segments and not texts and len(segments) > 60:
                 texts = _outlined_text(page, i, warnings)
+            pasted = scan_file.pasted_picture(page, len(segments))
+            if pasted:  # the sheet as it looks, frame and picture together
+                warnings.append(pasted)
+                stop = cancelled or (lambda: False)
+                got, more = scan_file.read_pasted_sheet(page, i, stop) or scan_file.read_pdf_page(page, i, stop)
+                pages.append(got)
+                warnings += more
+                scanned = True
+                continue
             rect = page.rect  # already the rotated (displayed) size
             pages.append(
                 Page(
@@ -163,6 +177,8 @@ def import_pdf(path: str | Path, progress=None, cancelled=None) -> DrawingDocume
             if progress:
                 progress(int(100 * (i + 1) / len(doc)))
             log.info("PDF page %d: %d segments, %d text spans", i + 1, len(segments), len(texts))
+        for shown, page in zip(pages, doc, strict=False):
+            shown.rotation = page.rotation
     finally:
         doc.close()
     kind = SourceKind.RASTER if scanned else SourceKind.PDF_VECTOR
@@ -185,8 +201,13 @@ def _outlined_text(page: fitz.Page, index: int, warnings: list[str]) -> list[Tex
     return texts
 
 
-def render_page_png(path: str | Path, page_index: int = 0, dpi: int = 200) -> bytes:
-    """Render a page to PNG bytes (used later for thumbnails and the AI engine)."""
+def render_page_png(
+    path: str | Path, page_index: int = 0, dpi: int = 200, rotation: int | None = None, most: int = 4000
+) -> bytes:
+    """Render a page to PNG bytes, at most ``most`` pixels wide or high."""
     with fitz.open(path) as doc:
-        pix = doc[page_index].get_pixmap(dpi=dpi)
+        page = doc[page_index]
+        if rotation is not None:
+            page.set_rotation(rotation)
+        pix = page.get_pixmap(dpi=int(min(dpi, most * 72 / max(page.rect.width, page.rect.height))))
         return pix.tobytes("png")

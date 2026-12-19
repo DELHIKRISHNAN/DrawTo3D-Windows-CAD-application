@@ -60,6 +60,36 @@ def _materials_shown(app, view) -> int:
     return len(seen)
 
 
+def _picture_works(win, out: Path) -> str:
+    """A small realistic picture: 'ok', or why not."""
+    from PIL import Image
+
+    from core.export.blender import BlenderError, own_api, render_picture
+
+    if own_api() is None:
+        return "not available"
+    shape, view = win.model_view.picture_input()
+    try:
+        made = render_picture(own_api(), shape, win.model_view.material(), view, out / "selftest_picture.png", (480, 300), 16)
+    except BlenderError as exc:
+        return f"failed: {exc}"
+    light = Image.open(made).convert("L").getextrema()
+    return "ok" if light[1] - light[0] > 60 else "failed: the picture is empty"
+
+
+def _step_has_material(win, out: Path) -> bool:
+    """Save the model in glass and look for colour and transparency in the file."""
+    view = win.model_view
+    before = view.material().name
+    view.blockSignals(True)
+    view.set_material("Blue glass")
+    saved = win.save_step(str(out / "selftest_glass.step"))
+    view.set_material(before)
+    view.blockSignals(False)
+    text = (out / "selftest_glass.step").read_text(encoding="ascii", errors="replace")
+    return saved and "COLOUR_RGB" in text and "SURFACE_STYLE_TRANSPARENT" in text
+
+
 def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     from PySide6.QtWidgets import QMessageBox
 
@@ -99,8 +129,11 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
             view.plotter.screenshot(str(out / "selftest_3d.png"))
             result["materials"] = _materials_shown(app, view)
         win.grab().save(str(out / "selftest_window.png"))
+        result["step_material"] = _step_has_material(win, out)
+        result["picture"] = _picture_works(win, out)
         result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"] and result["linked_widths"]
-        result["ok"] = result["ok"] and not result["scan"].startswith("volume")
+        result["ok"] = result["ok"] and result["step_material"] and not result["scan"].startswith("volume")
+        result["ok"] = result["ok"] and not result["picture"].startswith("failed")
     except Exception:  # noqa: BLE001 - the report must be written whatever happens
         result["error"] = traceback.format_exc()
     (out / "selftest.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

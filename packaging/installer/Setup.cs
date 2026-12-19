@@ -145,7 +145,7 @@ static class Installer
             k.SetValue("InstallLocation", dir);
             k.SetValue("UninstallString", un);
             k.SetValue("QuietUninstallString", un + " /S");
-            k.SetValue("EstimatedSize", 890000, RegistryValueKind.DWord);
+            k.SetValue("EstimatedSize", 1560000, RegistryValueKind.DWord);
             k.SetValue("NoModify", 1, RegistryValueKind.DWord);
             k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         }

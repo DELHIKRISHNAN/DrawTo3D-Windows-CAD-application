@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import tempfile
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QSettings, Qt, Signal
@@ -40,7 +41,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.12.0"
 PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
 OPEN_FILTER = (
     f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
@@ -77,6 +78,9 @@ class MainWindow(QMainWindow):
         self._job: Job | None = None
         self._after_job = None  # runs once the current job has fully ended
         self._draft_values: dict[str, dict[str, float]] = {}  # sizes entered in this session
+        self._draft_parts: dict = {}  # parts entered by hand in this session
+        self._pictures = tempfile.TemporaryDirectory(prefix="drawto3d_", ignore_cleanup_errors=True)
+        self._suggested: dict = {}  # what the app measured for the form, by drawing
 
         self._build_central()
         self._build_left_dock()
@@ -100,7 +104,9 @@ class MainWindow(QMainWindow):
 
         self.model_view = ModelView()
         self.model_view.set_material(self.settings.value("material"))
-        self.model_view.materialChanged.connect(lambda name: self.settings.setValue("material", name))
+        self.model_view.materialChanged.connect(self._on_material)
+        self.model_view.saveRequested.connect(self.save_step_dialog)
+        self.model_view.pictureRequested.connect(self.realistic_picture)
         self.tabs.addTab(self.model_view, "3D Model")
         from app.widgets.check_view import CheckView
 
@@ -184,6 +190,9 @@ class MainWindow(QMainWindow):
         self.act_convert.setEnabled(False)
         self.act_compare = act("Convert + compare with STEP…", lambda: self.convert_dialog(compare=True))
         self.act_compare.setEnabled(False)
+        self.act_hand = act("Enter by hand…", lambda: self.part_dialog())
+        self.act_hand.setToolTip("Type the steps and holes of the part beside its drawing")
+        self.act_hand.setEnabled(False)
         tb.addSeparator()
         act("Fit", self.drawing_view.fit, "F")
         self.act_settings = act("Settings", self._settings_dialog)
@@ -192,6 +201,7 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_open)
         m_file.addAction(self.act_convert)
         m_file.addAction(self.act_compare)
+        m_file.addAction(self.act_hand)
         self.recent_menu = m_file.addMenu("Open recent")
         self._refresh_recent()
         m_file.addSeparator()
@@ -245,9 +255,7 @@ class MainWindow(QMainWindow):
             return
         self._job = Job(load_drawing, p)
         self._job.worker.progress.connect(self.progress.setValue)
-        self._job.worker.finished.connect(self._on_loaded)
-        self._job.worker.failed.connect(self._on_failed)
-        self._job.worker.cancelled.connect(lambda: log.info("Import cancelled."))
+        self._job.when_done(self._on_loaded, self._on_failed, lambda: log.info("Import cancelled."))
         self._job.thread.finished.connect(self._job_done)
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -273,6 +281,40 @@ class MainWindow(QMainWindow):
 
         self._run_job(ask, "Reading the sizes", propose, self.document)
 
+    def part_dialog(self, why: str = "") -> None:
+        """Enter the part by hand beside its sheet: there is always a way to a model."""
+        from app.widgets.part_dialog import PartDialog
+        from core.analysis.measured import printed_numbers
+        from core.manual import build_by_hand
+
+        doc = getattr(self, "document", None)
+        if doc is None or self._job is not None:
+            return
+        src = Path(doc.source_path)
+        start = self._draft_parts.get(str(src))
+        if start is None and str(src) not in self._suggested:
+            from core.pipeline import propose_part
+
+            def then(got) -> None:
+                self._suggested[str(src)] = got
+                self._after_job = lambda: self.part_dialog(why)
+
+            self._run_job(then, "Measuring the part", propose_part, doc)
+            return
+        start = start or self._suggested.get(str(src))
+        numbers = [n.value for n in printed_numbers(doc.pages[0]) if n.weight >= 1] if doc.pages else []
+        dlg = PartDialog(_sheet_picture(doc), why, start, numbers, self)
+        if dlg.exec() != PartDialog.Accepted:
+            log.info("No part was entered.")
+            return
+        part = self._draft_parts[str(src)] = dlg.part()
+        folder = Path(self.settings.value("last_export_dir", str(src.parent)))
+        out, _ = QFileDialog.getSaveFileName(self, "Export STEP", str(folder / (src.stem + ".step")), "STEP files (*.step *.stp)")
+        if not out:
+            return
+        self.settings.setValue("last_export_dir", str(Path(out).parent))
+        self._run_job(self._on_converted, "Building the part", build_by_hand, doc, part, out, self.model_view.material())
+
     def _ask_values(self, src: Path, questions, then) -> None:
         from app.widgets.values_dialog import ValuesDialog
         from core.choices import remembered
@@ -284,6 +326,9 @@ class MainWindow(QMainWindow):
         previous = self._draft_values.get(str(src)) or remembered(src)
         dlg = ValuesDialog(questions, previous, self)
         if dlg.exec() != ValuesDialog.Accepted:
+            if dlg.by_hand:
+                self.part_dialog()
+                return
             log.info("Conversion cancelled.")
             return
         values = dlg.values()
@@ -310,19 +355,93 @@ class MainWindow(QMainWindow):
 
     def convert_file(self, src: str, out: str, ref: str | None = None, blocking: bool = False, values=None) -> None:
         log.info("Converting %s → %s ...", Path(src).name, Path(out).name)
+        look = self.model_view.material()
         if blocking:
-            self._on_converted(_convert_with_preview(src, out, ref, values))
+            self._on_converted(_convert_with_preview(src, out, ref, values, look))
             return
-        self._run_job(self._on_converted, "Conversion", _convert_with_preview, src, out, ref, values)
+        self._run_job(self._on_converted, "Conversion", _convert_with_preview, src, out, ref, values, look)
+
+    def _on_material(self, name: str) -> None:
+        self.settings.setValue("material", name)
+        res = getattr(self, "last_conversion", None)
+        if res is not None and getattr(res.look, "name", None) != name:
+            log.info("Material: %s. Press Save STEP to put it into the STEP file.", name)
+
+    def realistic_picture(self) -> None:
+        """A photo-like picture of the model as it is shown, made by Blender in the background."""
+        from core.export.blender import find_blender, render_picture
+
+        if self._job is not None or self.model_view.solid is None:
+            return
+        blender = find_blender(self.settings.value("blender")) or self._ask_for_blender()
+        if blender is None:
+            return
+        shape, view = self.model_view.picture_input()
+        out = Path(self._pictures.name) / "picture.png"
+        log.info("Blender is making the picture (%s). This can take a few minutes.", blender)
+        look = self.model_view.material()
+        self._run_job(self._on_picture, "The picture", render_picture, blender, shape, look, view, out)
+
+    def _ask_for_blender(self) -> Path | None:
+        box = QMessageBox(QMessageBox.Information, "Blender is needed", "", QMessageBox.Cancel, self)
+        box.setText(
+            "The realistic picture is made by Blender, a free program that was not found on this computer.\n\n"
+            "Install it from blender.org and press the button again. If you already have it, show DrawTo3D where it is."
+        )
+        choose = box.addButton("Choose blender.exe…", QMessageBox.ActionRole)
+        box.exec()
+        if box.clickedButton() is not choose:
+            return None
+        path, _ = QFileDialog.getOpenFileName(self, "Where is Blender?", "", "Blender (blender.exe)")
+        if not path:
+            return None
+        self.settings.setValue("blender", path)
+        return Path(path)
+
+    def _on_picture(self, picture) -> None:
+        from app.widgets.picture_dialog import PictureDialog
+
+        log.info("The picture is ready.")
+        res = getattr(self, "last_conversion", None)
+        start = Path(res.step_path or res.recipe.source_drawing) if res is not None else Path("part")
+        self._after_job = lambda: PictureDialog(picture, start.with_suffix(".png"), self).exec()
+
+    def save_step_dialog(self) -> None:
+        """Write the model again, with the material chosen now."""
+        res = getattr(self, "last_conversion", None)
+        if res is None:
+            return
+        start = str(res.step_path or Path(res.recipe.source_drawing).with_suffix(".step"))
+        out, _ = QFileDialog.getSaveFileName(self, "Save STEP", start, "STEP files (*.step *.stp)")
+        if out:
+            self.save_step(out)
+
+    def save_step(self, out: str) -> bool:
+        import json
+
+        res = self.last_conversion
+        try:
+            res.save_step(out, self.model_view.material())
+            report = json.dumps(res.report(), indent=2, default=str)
+            Path(out).with_suffix(".report.json").write_text(report, encoding="utf-8")
+        except (OSError, RuntimeError) as exc:
+            log.error("The STEP file could not be saved: %s", exc)
+            QMessageBox.critical(self, "Not saved", f"{exc}\n\nIs the file open in another program?")
+            return False
+        log.info("STEP written: %s", res.step_path)
+        log.info("In the STEP file: %s", _carried(res))
+        if (res.verification or {}).get("verdict") == "FAIL":
+            log.warning("The check of this model failed. Do not use this STEP file as it is.")
+        return True
 
     def _run_job(self, on_done, what: str, fn, *args) -> None:
         self._job = Job(fn, *args)
         self._job.worker.progress.connect(self.progress.setValue)
-        self._job.worker.finished.connect(on_done)
-        self._job.worker.failed.connect(
-            lambda m: (log.error("%s failed: %s", what, m), QMessageBox.critical(self, f"{what} failed", m))
+        self._job.when_done(
+            on_done,
+            lambda m: self._on_job_failed(what, m),
+            lambda: log.info("%s cancelled.", what),
         )
-        self._job.worker.cancelled.connect(lambda: log.info("%s cancelled.", what))
         self._job.thread.finished.connect(self._job_done)
         self.progress.setValue(0)
         self.progress.setVisible(True)
@@ -330,7 +449,17 @@ class MainWindow(QMainWindow):
         self.act_open.setEnabled(False)
         self.act_convert.setEnabled(False)
         self.act_compare.setEnabled(False)
+        self.act_hand.setEnabled(False)
         self._job.start()
+
+    def _on_job_failed(self, what: str, message: str) -> None:
+        kind, _, text = message.partition(": ")
+        if kind in ("NotReadable", "InputError"):
+            log.warning("%s", text)
+            self._after_job = lambda: self.part_dialog(text)  # when the worker is gone
+            return
+        log.error("%s failed: %s", what, message)
+        QMessageBox.critical(self, f"{what} failed", message)
 
     def _on_converted(self, res) -> None:
         import json
@@ -348,6 +477,7 @@ class MainWindow(QMainWindow):
         level = {"PASS": logging.INFO, "FAIL": logging.ERROR}.get(check["verdict"], logging.WARNING)
         lines = [
             f"STEP written: {res.step_path}",
+            f"In the STEP file: {_carried(res)}",
             f"Report: {rep}",
             f"Valid solid: {c.get('valid')}   Volume: {c.get('volume_mm3'):.3f} mm³",
             f"Diameters: {', '.join(f'Ø{d:g}' for d in c.get('diameters', []))}   "
@@ -378,13 +508,23 @@ class MainWindow(QMainWindow):
         if notes:
             text += "\n\nPlease review:\n• " + "\n• ".join(notes)
         if check["verdict"] == "FAIL":
-            QMessageBox.warning(self, "Converted, but the check failed", text + "\n\nDo not use this STEP file as it is.")
+            box = QMessageBox(QMessageBox.Warning, "Converted, but the check failed", "", QMessageBox.Close, self)
+            box.setText(text + "\n\nDo not use this STEP file as it is.")
+            by_hand = box.addButton("Enter the part by hand…", QMessageBox.ActionRole)
+            box.exec()
+            if box.clickedButton() is by_hand:
+                if self._job is None:
+                    self.part_dialog()
+                else:
+                    self._after_job = self.part_dialog
         else:
             QMessageBox.information(self, "Conversion complete", text)
 
     def _remember_values(self, res) -> None:
         from core.choices import keys_of, remember
 
+        if res.section is None:  # entered by hand
+            return
         dims = res.section.dims
         chosen = {k: d.parsed.chosen for k, d in zip(keys_of(dims), dims, strict=True) if d.parsed.chosen is not None}
         if not chosen or (res.verification or {}).get("verdict") == "FAIL":
@@ -443,6 +583,7 @@ class MainWindow(QMainWindow):
         has_doc = getattr(self, "document", None) is not None
         self.act_convert.setEnabled(has_doc)
         self.act_compare.setEnabled(has_doc)
+        self.act_hand.setEnabled(has_doc)
         then, self._after_job = self._after_job, None
         if then:
             then()
@@ -457,6 +598,7 @@ class MainWindow(QMainWindow):
         self.tabs.setTabText(self.tabs.indexOf(self.check_view), "Check")
         self.act_convert.setEnabled(True)
         self.act_compare.setEnabled(True)
+        self.act_hand.setEnabled(True)
         page = doc.pages[0] if doc.pages else None
         self.drawing_view.set_page(page)
         self._add_recent(doc.source_path)
@@ -687,8 +829,37 @@ def _esc(s: str) -> str:
     return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _convert_with_preview(src, out, ref=None, values=None, progress=lambda p: None, cancelled=lambda: False):
+def _carried(res) -> str:
+    """What the STEP file says about the material, in words."""
+    from core.export.step import material_record
+
+    record = material_record(res.look, res.recipe.material)
+    look = "no colour (Standard look)" if res.look is None or res.look.plain else f"{res.look.name} colour"
+    if not record:
+        return f"{look}, no material name"
+    return f"{look}, material '{record[0]}'" + (" as the drawing states" if res.recipe.material else "")
+
+
+def _sheet_picture(doc):
+    """The first page as a picture, upright; None when the source has no pages (DXF)."""
+    from PySide6.QtGui import QPixmap
+
+    picture = QPixmap()
+    path = Path(doc.source_path)
+    try:
+        if path.suffix.lower() == ".pdf":
+            from core.importers.pdf_vector import render_page_png
+
+            picture.loadFromData(render_page_png(path, rotation=doc.pages[0].rotation if doc.pages else None))
+        else:
+            picture.load(str(path))
+    except Exception as exc:  # noqa: BLE001 - the form works without the picture
+        log.debug("No picture of the sheet: %s", exc)
+    return None if picture.isNull() else picture
+
+
+def _convert_with_preview(src, out, ref=None, values=None, look=None, progress=lambda p: None, cancelled=lambda: False):
     """Worker-thread job. (The 3D view is built afterwards in the GUI thread: VTK needs it.)"""
     from core.pipeline import convert
 
-    return convert(src, out, ref, progress=progress, cancelled=cancelled, values=values)
+    return convert(src, out, ref, progress=progress, cancelled=cancelled, values=values, look=look)

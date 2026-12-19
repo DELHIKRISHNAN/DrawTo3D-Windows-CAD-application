@@ -15,7 +15,9 @@ HOW TO USE
 2. Convert to STEP (Ctrl+E). A table shows the sizes the tolerances leave open:
    keep the suggested values or enter your own, confirm the unclear ones,
    then choose where to save the file.
-3. 3D Model tab: the part with its dimensions. Material: metal, wood, glass or plastic look. Check tab: model compared with the drawing.
+3. 3D Model tab: the part with its dimensions. Material: metal, wood, glass or plastic look;
+   Save STEP puts its colour into the file. Realistic picture makes a photo-like image
+   of the part from the side shown (made by Blender, which is included). Check tab: model compared with the drawing.
 A sample drawing is in _internal\samples\sample_flanged_bush.pdf
 
 WHAT IT CAN CONVERT
@@ -25,4 +27,5 @@ Scans: compare the numbers with the sheet. Numbers that were hard to read must b
 Always read the Check tab before using a model.
 
 Everything runs on your computer; drawings are not sent anywhere.
+Blender is free software under the GPL-3.0: see _internal\blender\README.txt
 Source code: https://github.com/DELHIKRISHNAN/DrawTo3D-Windows-CAD-application
