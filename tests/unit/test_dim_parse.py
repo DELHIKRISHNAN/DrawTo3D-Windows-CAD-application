@@ -73,7 +73,7 @@ def test_parse(text, kind, value, lower, upper, mult, ref, limit, angle):
         "MATERIAL: SAE J403 1018 STEEL",
         "04APR16",
         "SCALE 2:1",
-        "47281-59",
+        "12345-67",
         "ECR 30086",
         "SHEET 1 OF 1",
         "(10.5",

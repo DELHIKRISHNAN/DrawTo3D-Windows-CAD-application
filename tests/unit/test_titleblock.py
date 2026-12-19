@@ -114,7 +114,7 @@ def test_value_in_same_cell_below_right_of_label():
     page = _tpage(
         [
             _tspan("DRAWING NUMBER:", 733.7, 549.8, 774.7, 557.5, 4.55),
-            _tspan("47281-59", 770.9, 553.5, 820.8, 571.2, 10.4),
+            _tspan("12345-67", 770.9, 553.5, 820.8, 571.2, 10.4),
             _tspan("1 OF 1", 761.2, 567.8, 779.8, 574.5, 3.9),
             _tspan("TITLE:", 688.8, 527.6, 705.1, 535.4, 4.55),
             _tspan("IDLER PULLEY", 731.1, 534.0, 777.9, 545.0, 6.5),
@@ -123,7 +123,7 @@ def test_value_in_same_cell_below_right_of_label():
             _tspan("1", 804.5, 579.7, 808.9, 592.2, 7.35),
         ]
     )
-    assert find_field(page, "drawing_number") == "47281-59"
+    assert find_field(page, "drawing_number") == "12345-67"
     assert find_field(page, "title") == "IDLER PULLEY"
     assert find_field(page, "scale") == "1:1"
 
