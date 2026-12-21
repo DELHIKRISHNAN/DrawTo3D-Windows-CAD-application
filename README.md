@@ -8,7 +8,7 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.13.0):**
+**Status (v0.14.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -26,7 +26,12 @@ listed for review instead of being guessed silently.
 - Relief grooves, thread ends and other corners that are neither fillets nor chamfers are kept as they are drawn.
 - Numbers of a scan that were read only in part are enlarged and read a second time.
 - The weight in the title block is compared with the model, also when it stands in a cell of its own.
-- Holes beside the axis and hexagon sockets that a turned model leaves out are listed; such a model is never a clean pass.
+- Holes beside the axis and hexagon sockets are cut when the views show their size, place and depth; those that are left out
+  are listed. Either way the model is never a clean pass: the app asks you to compare them with the sheet.
+- Coarse or worn scans: circles are found also when they are broken into pieces, numbers are read in every direction, and
+  rings and **grooved belt pulleys** are built from the sizes and callouts printed on the sheet (marked not checked).
+- Parts whose flange, body and bore each have an axis of their own.
+- **Convert a folder…** converts every drawing in a folder and lists which ones need a look, and why.
 - Of an assembly, the one part whose section was read is built, and the app says so.
 - Not read reliably: prismatic parts, coarse or worn scans, and drawings pasted into a PDF as a small picture. These lead to the questions or the form above; the app does not guess.
 - Scanned drawings (picture PDFs, PNG, JPG, TIF, BMP) are read on your computer, see

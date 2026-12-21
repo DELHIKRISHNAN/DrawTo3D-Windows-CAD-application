@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QBrush, QColor, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -26,10 +27,10 @@ from PySide6.QtWidgets import (
 )
 
 from core.choices import parse_value
-from core.manual import InputError, PartInput, check
+from core.manual import InputError, PartInput, check, to_part
 from core.models.recipe import Cut
 
-SHAPES = [("Round hole", "round"), ("Hexagon (across flats)", "hexagon")]
+SHAPES = [("Round hole", "round"), ("Hexagon (across flats)", "hexagon"), ("Step added at the end", "boss")]
 RIMS = [("Sharp", None), ("Rounded R", "round"), ("Bevelled C", "chamfer")]
 ENDS = [("Left end", "left"), ("Right end", "right")]
 
@@ -72,8 +73,9 @@ class Preview(QWidget):
             return
         p.setRenderHint(QPainter.Antialiasing)
         part, big = self.part, max(d for d, _ in self.part.outside)
-        k = min((self.width() - 60) / (part.length + big), (self.height() - 20) / big)
-        x0, mid = 20.0, self.height() / 2
+        ends = {e: max([c.depth for c in part.cuts if c.shape == "boss" and c.end == e], default=0) for e in ("left", "right")}
+        k = min((self.width() - 60) / (part.length + sum(ends.values()) + big), (self.height() - 20) / big)
+        x0, mid = 20.0 + ends["left"] * k, self.height() / 2
         line, steel, white = QPen(QColor("#1d2a3a"), 1.4), QBrush(QColor("#b9c7d8")), QBrush(QColor("white"))
 
         def steps(rows, offset, brush) -> None:
@@ -85,16 +87,23 @@ class Preview(QWidget):
                 z += n
 
         p.setPen(line)
+        p.setBrush(steel)
+        for c in part.cuts:
+            if c.shape == "boss":
+                z = -c.depth if c.end == "left" else part.length
+                p.drawRect(QRectF(x0 + z * k, mid - (c.x + c.size / 2) * k, c.depth * k, c.size * k))
         steps(part.outside, 0.0, steel)
         steps(part.inside, part.bore_offset, white)
         for c in part.cuts:
-            depth = c.depth or part.length
-            z = 0.0 if c.end == "left" else part.length - depth
+            if c.shape == "boss":
+                continue
+            depth = c.depth or part.length + sum(ends.values())
+            z = (0.0 if c.depth else -ends["left"]) if c.end == "left" or not c.depth else part.length - depth
             p.setBrush(Qt.NoBrush)
             p.setPen(QPen(QColor("#c2410c"), 1.2, Qt.DashLine))
             p.drawRect(QRectF(x0 + z * k, mid - (c.x + c.size / 2) * k, depth * k, c.size * k))
         # seen from the left end; the offset points up in both views
-        cx = x0 + part.length * k + 20 + big * k / 2
+        cx = x0 + (part.length + ends["right"]) * k + 20 + big * k / 2
         p.setPen(line)
         p.setBrush(steel)
         for d, _ in sorted(part.outside, reverse=True):
@@ -269,6 +278,16 @@ class PartDialog(QDialog):
             for w in (QLabel(text), kind, size):
                 both.addWidget(w)
         off.addRow("Outer rim (size in mm)", both)
+        self.extras = QCheckBox()
+        self._extras = (start.grooves, start.lead) if start else (None, None)
+        grooves, lead = self._extras
+        text = [grooves.text()] if grooves else []
+        text += [f"bore opened {lead[0]:g} mm at {lead[1]:g}° at both ends"] if lead else []
+        self.extras.setText("Also build: " + "; ".join(text))
+        self.extras.setChecked(bool(text))
+        self.extras.setVisible(bool(text))
+        self.extras.toggled.connect(lambda _on: self._refresh())
+        off.addRow(self.extras)
         lay.addLayout(off)
         lay.addStretch(1)
         split = QSplitter()
@@ -319,7 +338,10 @@ class PartDialog(QDialog):
                     if kind.currentData()
                 },
             )
+            if self.extras.isChecked():
+                part.grooves, part.lead = self._extras
             check(part)
+            to_part(part)
         except InputError as exc:
             self.status.setText(str(exc))
             self.status.setStyleSheet("color:#d97706; font-weight:600;")

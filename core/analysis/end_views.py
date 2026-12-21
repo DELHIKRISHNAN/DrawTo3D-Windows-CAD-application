@@ -37,6 +37,9 @@ class Suggestion:
     inside: list[str] = field(default_factory=list)
     holes: list[str] = field(default_factory=list)
     score: float = 0.0
+    runs: list[tuple[float, float] | None] = field(default_factory=list)  # each hole in the section, mm from its left end
+    seen_from: list[str] = field(default_factory=list)  # the end at which each hole is drawn
+    place: tuple[float, float, bool, float] = (0.0, 0.0, False, 1.0)  # section on the sheet: from, to, upright, scale
 
 
 def suggest(page: Page, sheet_scale: float = 1.0, first_angle: bool = False) -> Suggestion | None:
@@ -409,6 +412,7 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
 
     bore: list[tuple[float, float, float, str]] = []
     cuts: list[tuple[Cut, str]] = []
+    extra: dict[int, tuple] = {}
     for outline, holes in both:
         from_left = (outline.x < x0) != first_angle  # third angle: the left view looks at the left end
         for h in sorted(holes, key=lambda o: -o.r):
@@ -448,6 +452,10 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
                  and math.hypot(c.x - x, c.y - y) < 0.35), None)  # fmt: skip
             if same is None:
                 cuts.append((Cut(shape="hexagon" if h.hexagon else "round", size=d, x=x, y=y, end=end, depth=depth), where))
+                extra[id(cuts[-1][0])] = (
+                    ((got[0] - x0) / k, (got[1] - x0) / k) if got else None,
+                    "left" if from_left else "right",
+                )
     cuts = _without_rims(cuts)
     inside, why_in = _bore_steps(bore, x1 - x0, total, size)
     part = PartInput(
@@ -461,7 +469,10 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
         log.debug("Not suggested: %s", exc)
         return None
     score = fit + 2 * len(cuts) + 2 * len(inside) + len(outside)
-    return Suggestion(part, why_out, why_in, [w for _, w in cuts], score)
+    more = [extra[id(c)] for c, _ in cuts]
+    return Suggestion(
+        part, why_out, why_in, [w for _, w in cuts], score, [r for r, _ in more], [s for _, s in more], (x0, x1, turned, k)
+    )
 
 
 def _without_rims(cuts):

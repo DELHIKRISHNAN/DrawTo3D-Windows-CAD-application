@@ -73,6 +73,8 @@ def reasons(v: dict) -> list[str]:
     if n["UNVERIFIED"]:
         text += f", {n['UNVERIFIED']} not checked (not tied to a feature of the model)"
     out.append(text + ".")
+    if v.get("holes"):
+        out.append(f"{v['holes']}: compare them with the sheet.")
     if v.get("not_built"):
         out.append(v["not_built"])
     m = v["mass"]
@@ -352,6 +354,13 @@ def verify(res, page=None) -> dict:
         "volume_mm3": round(solid.Volume(), 3),
     }
     sec = res.section
+    if sec is not None and sec.part.cuts:  # the outline and its sizes belong to the turned shape, before the holes
+        from core.builders.revolved import build_revolved
+
+        solid = build_revolved((sec.turned or sec.part).model_copy(update={"cuts": []}))
+        checks_holes = True
+    else:
+        checks_holes = False
     if getattr(sec, "bore", None):
         out["profile"], dims = _check_sleeve(sec, solid)
     else:
@@ -364,7 +373,7 @@ def verify(res, page=None) -> dict:
     stated = stated_mass_kg(page) if page is not None else res.checks.get("title_block_mass_kg")
     steel = not mass_model and bool(stated)
     if steel:  # the material stands in the notes; nearly all of these parts are steel, and the text says so
-        mass_model = solid.Volume() * 7.85e-6
+        mass_model = res.solid.Volume() * 7.85e-6
     if mass_model and stated:
         diff = 100 * (mass_model - stated) / stated
         out["mass"] = {
@@ -388,6 +397,9 @@ def verify(res, page=None) -> dict:
         checks.append("CHECK")
     if getattr(sec, "measured", 0):  # the model was built from the outline, so agreeing with it proves little
         out["measured"] = sec.measured
+        checks.append("CHECK")
+    if checks_holes:  # their places and depths were measured in the views
+        out["holes"] = f"{len(sec.part.cuts)} hole(s) or pocket(s) beside the turned shape were measured in the views"
         checks.append("CHECK")
     if getattr(sec, "not_built", ""):
         out["not_built"] = sec.not_built

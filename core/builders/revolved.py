@@ -33,10 +33,20 @@ def build_revolved(part: RevolvedPart) -> cq.Solid:
 def _cut(solid: cq.Solid, part: RevolvedPart) -> cq.Solid:
     z0, z1 = (f(s.start[0] for s in part.segments) for f in (min, max))
     length, over = z1 - z0, 1.0
+    low, high = z0, z1  # with the steps added at the ends
     for c in part.cuts:
+        if c.shape == "boss":
+            at, start = (z0 - c.depth, z0) if c.end == "left" else (z1, z1 + c.depth)
+            low, high = min(low, at), max(high, start)
+            solid = solid.fuse(cq.Workplane("XY", origin=(c.x, c.y, at)).circle(c.size / 2).extrude(start - at).val())
+    for c in part.cuts:
+        if c.shape == "boss":
+            continue
         a, b = c.start, c.start + c.depth if c.depth else length
         a, b = (a - over if a < 1e-6 else a), (b + over if b > length - 1e-6 else b)  # cut clean through an end face
         a, b = (z0 + a, z0 + b) if c.end == "left" else (z1 - b, z1 - a)
+        if not c.depth:
+            a, b = min(a, low - over), max(b, high + over)
         wp = cq.Workplane("XY", origin=(c.x, c.y, a))
         wp = wp.circle(c.size / 2) if c.shape == "round" else wp.polygon(6, c.size / math.cos(math.pi / 6))
         solid = solid.cut(wp.extrude(b - a).val())

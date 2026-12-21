@@ -97,14 +97,32 @@ def suggested_part(doc):
     return suggest(doc.pages[0], scale, first) if doc.pages else None
 
 
+def views_part(doc):
+    """The part as the views show it when the section cannot be read: a Suggestion, or None.  Slow on a scan."""
+    from core.analysis.stated_ring import read_ring
+    from core.analysis.stepped_walls import read_steps
+
+    got = suggested_part(doc)
+    if got is not None and got.part.cuts:
+        return got
+    if not doc.pages or not doc.pages[0].scanned:
+        return None
+    tb, page = doc.title_block, doc.pages[0]
+    if page._views is None:
+        scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
+        page._views = [read_steps(page, scale) or read_ring(page)]
+    return page._views[0]
+
+
 def propose_part(doc, progress=lambda p: None, cancelled=lambda: False):
     """A start for the form in which the part is entered by hand: a Suggestion, or None."""
     from core.analysis.end_views import Suggestion
     from core.manual import InputError, check, steps_of
 
-    got = suggested_part(doc)
-    if got is not None and got.part.cuts:
+    got = views_part(doc)
+    if got is not None:
         return got
+    got = suggested_part(doc)
     try:  # without holes beside the axis the section says more: it is also read on sheets printed at an odd scale
         sec = read_section(doc)
         part = steps_of(sec.part)
@@ -134,7 +152,15 @@ def read_section(doc, values: dict[str, float] | None = None):
                     "The app measured the part on its views instead."
                 )
             sec.doubt = ""
-        sec.not_built = _not_built(sec, seen)
+        if sec.measured and sec.doubt and not values and views_part(doc) is not None:
+            raise NotReadable(
+                "The section on this sheet could not be read reliably. The app built the part from its views and the "
+                "sizes printed beside them instead."
+            )
+        from core.analysis.extra_holes import add_holes
+
+        kept = add_holes(sec, seen, doc.pages[0])
+        sec.not_built = _not_built(sec, seen, kept)
         if sec.not_built:
             sec.part.notes.insert(0, sec.not_built)
         if sec.measured and _item_rows(doc.pages[0]) > 1:
@@ -164,7 +190,7 @@ def _spans_the_sheet(sec, page) -> bool:
     return largest > 5 and abs(across - largest) < 0.05 and any(abs(along - v) < 0.05 for v in lengths)
 
 
-def _not_built(sec, seen) -> str:
+def _not_built(sec, seen, kept=()) -> str:
     """Holes in the views that the turned model leaves out, as a sentence for the user"""
     if seen is None or seen.score <= 0:
         return ""
@@ -172,6 +198,7 @@ def _not_built(sec, seen) -> str:
     left_out = [
         c
         for c in seen.part.cuts
+        if not any(c is q for q in kept)
         if c.shape != "round" or (max(abs(c.x), abs(c.y)) > 0.3 and abs((c.x**2 + c.y**2) ** 0.5 - off) > 0.3)
     ]
     if not left_out:
@@ -205,8 +232,8 @@ def _from_the_views(doc, step_path, look, progress, cancelled) -> ConversionResu
     """A model of a sheet that cannot be read, when its views show the part clearly enough; never called checked."""
     from core.manual import InputError, build_by_hand
 
-    got = suggested_part(doc)
-    if got is None or not got.part.cuts:
+    got = views_part(doc)
+    if got is None:
         return None
     try:
         res = build_by_hand(doc, got.part, step_path, look, progress, cancelled)
@@ -218,9 +245,13 @@ def _from_the_views(doc, step_path, look, progress, cancelled) -> ConversionResu
     part.source = "measured on the views"
     rows = [f"Outside Ø{d:g} x {n:g}: {w}." for (d, n), w in zip(got.part.outside, got.outside, strict=False)]
     rows += [f"Inside Ø{d:g} x {n:g}: {w}." for (d, n), w in zip(got.part.inside, got.inside, strict=False) if d]
-    rows += [
-        f"{c.shape.capitalize()} {c.size:g} at {c.x:g}, {c.y:g}: {w}." for c, w in zip(got.part.cuts, got.holes, strict=False)
-    ]
+    for c, w in zip(got.part.cuts, got.holes, strict=False):
+        name = "Step beside the axis Ø" if c.shape == "boss" else f"{c.shape.capitalize()} "
+        rows.append(f"{name}{c.size:g} at {c.x:g}, {c.y:g}: {w}.")
+    if got.part.grooves:
+        rows.append(f"Built from the callouts: {got.part.grooves.text()}; the row of grooves is in the middle.")
+    if got.part.lead:
+        rows.append(f"Bore opened at both ends: {got.part.lead[0]:g} mm long at {got.part.lead[1]:g}°.")
     part.notes = [MEASURED_ONLY, *rows]
     from core.manual import NOT_COMPARED
 

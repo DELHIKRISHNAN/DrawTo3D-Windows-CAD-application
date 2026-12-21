@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from core.models.recipe import Cut, PartFamily, PartRecipe, ProfileSegment, RevolvedPart
@@ -20,12 +20,30 @@ class InputError(ValueError):
 
 
 @dataclass
+class Grooves:
+    """Belt grooves in the middle of a one-step outside, as pulleys are dimensioned"""
+
+    count: int
+    pitch: float
+    ball: float  # Ø of the gauge ball
+    over: float  # Ø over two balls that lie in a groove
+    angle: float
+    radius: float  # at the bottom of the grooves and at the tips between them
+
+    def text(self) -> str:
+        shape = f"{self.angle:g}°, R{self.radius:g}, Ø{self.over:g} over a ball Ø{self.ball:g}"
+        return f"{self.count} grooves, pitch {self.pitch:g}, {shape}"
+
+
+@dataclass
 class PartInput:
     outside: list[tuple[float, float]]  # (Ø, length) from the left end
     inside: list[tuple[float, float]] = field(default_factory=list)  # the same; Ø 0 = solid there
     bore_offset: float = 0.0
     cuts: list[Cut] = field(default_factory=list)
     edges: dict[str, tuple[str, float]] = field(default_factory=dict)  # "left"/"right": ("round" or "chamfer", size)
+    grooves: Grooves | None = None
+    lead: tuple[float, float] | None = None  # length and angle of the taper at both ends of a plain bore
 
     @property
     def length(self) -> float:
@@ -52,11 +70,86 @@ def check(p: PartInput) -> None:
         both = sum(s for _, s in p.edges.values()) if len(p.outside) == 1 else size
         if size < 0 or both >= n or size >= d / 2:
             raise InputError(f"The edge of {size:g} mm at the {end} end does not fit the step Ø{d:g} x {n:g}.")
+    if p.grooves and len(p.outside) != 1:
+        raise InputError("Grooves need an outside of one step.")
     for c in p.cuts:
+        if c.shape == "boss" and (c.size <= 0 or c.depth <= 0):
+            raise InputError("A step beside the axis needs a Ø and a length (its depth) greater than 0.")
         if c.size <= 0 or c.depth < 0:
             raise InputError("Every hole needs a size greater than 0; depth 0 means through.")
-        if math.hypot(c.x, c.y) - c.size / 2 > max(d for d, _ in p.outside) / 2:
+        if math.hypot(c.x, c.y) - c.size / 2 > max(d for d, _ in p.outside) / 2 and c.shape != "boss":
             raise InputError(f"The hole at X {c.x:g}, Y {c.y:g} lies outside the part.")
+
+
+def _corner(p, q, r, size: float):
+    """The outline p-q-r with its corner q rounded: (first point, middle, last point) of the arc"""
+    u, v = ((a[0] - q[0], a[1] - q[1]) for a in (p, r))
+    nu, nv = math.hypot(*u), math.hypot(*v)
+    u, v = (u[0] / nu, u[1] / nu), (v[0] / nv, v[1] / nv)
+    half = math.acos(max(-1.0, min(1.0, u[0] * v[0] + u[1] * v[1]))) / 2
+    away = size / math.tan(half)
+    if away > min(nu, nv) + 1e-6:
+        raise InputError(f"The radius {size:g} does not fit the grooves.")
+    b = (u[0] + v[0], u[1] + v[1])
+    nb = math.hypot(*b)
+    to = size / math.sin(half) - size
+    return (
+        (q[0] + u[0] * away, q[1] + u[1] * away),
+        (q[0] + b[0] / nb * to, q[1] + b[1] / nb * to),
+        (q[0] + v[0] * away, q[1] + v[1] * away),
+    )
+
+
+def _grooved(p: PartInput) -> list[ProfileSegment]:
+    """Outline of a grooved ring: the gauge ball touches both flanks, which fixes how deep the grooves are"""
+    g, (d, length) = p.grooves, p.outside[0]
+    half = math.radians(g.angle / 2)
+    bottom = (g.over - g.ball) / 2 - g.ball / 2 / math.sin(half)  # where the flanks would meet
+    tip = bottom + g.pitch / 2 / math.tan(half)
+    wide = (d / 2 - bottom) * math.tan(half)
+    first = length / 2 - (g.count - 1) * g.pitch / 2
+    kind, rim = p.edges.get("left", ("round", 0.0))
+    corners: list[tuple[tuple[float, float], float]] = [((0.0, 0.0), 0.0)]
+    if kind == "chamfer" and rim:
+        corners += [((0.0, d / 2 - rim), 0.0), ((rim, d / 2), 0.0)]
+    else:
+        corners += [((0.0, d / 2), rim)]
+    corners.append(((first - wide, d / 2), g.radius))
+    for i in range(g.count):
+        z = first + i * g.pitch
+        corners.append(((z, bottom), g.radius))
+        if i < g.count - 1:
+            corners.append(((z + g.pitch / 2, tip), g.radius))
+    ends = [((length - z, r), size) for (z, r), size in corners[: 4 if kind == "chamfer" and rim else 3]]
+    corners += ends[::-1]
+    if first - wide <= rim or bottom <= 0:
+        raise InputError("The grooves do not fit the width of the part.")
+    out, at = [], corners[0][0]
+    for i in range(1, len(corners) + 1):
+        q, size = corners[i % len(corners)]
+        if size:
+            a, m, b = _corner(corners[i - 1][0], q, corners[(i + 1) % len(corners)][0], size)
+            out.append(ProfileSegment(kind="line", start=at, end=a, face=_face(at, a)))
+            out.append(ProfileSegment(kind="arc", start=a, end=b, mid=m, face="torus"))
+            at = b
+        else:
+            out.append(ProfileSegment(kind="line", start=at, end=q, face=_face(at, q)))
+            at = q
+    return out
+
+
+def _tapered_bore(segments, d: float, length: float, lead) -> list[ProfileSegment]:
+    """The outline with a plain bore that opens at both ends, instead of the closed axis side"""
+    n, angle = lead
+    r, wide = d / 2, d / 2 + n * math.tan(math.radians(angle))
+    body = [s for s in segments if not (s.start[1] < 1e-9 and s.end[1] < 1e-9)]
+    first, last = body[0], body[-1]
+    if min(first.end[1], last.start[1]) <= wide or 2 * n >= length:
+        raise InputError("The taper of the bore does not fit the part.")
+    body[0] = first.model_copy(update={"start": (0.0, wide)})
+    body[-1] = last.model_copy(update={"end": (length, wide)})
+    way = [(length, wide), (length - n, r), (n, r), (0.0, wide)]
+    return body + [ProfileSegment(kind="line", start=s, end=e, face=_face(s, e)) for s, e in zip(way, way[1:], strict=False)]
 
 
 def _ends(steps) -> list[tuple[float, float]]:
@@ -107,6 +200,11 @@ def to_part(p: PartInput) -> RevolvedPart:
         )
         for s, e in zip(outline, outline[1:] + outline[:1], strict=True)
     ]
+    if p.grooves:
+        segments = _grooved(p)
+    if p.lead and len(p.inside) == 1 and not p.bore_offset:
+        segments = _tapered_bore(segments, p.inside[0][0], p.length, p.lead)
+        p = replace(p, inside=[])
     bore: list[Cut] = []
     for (a, b), (d, _) in zip(_ends(p.inside), p.inside, strict=True):
         if d and bore and bore[-1].size == d and abs(bore[-1].start + bore[-1].depth - a) < 1e-9:

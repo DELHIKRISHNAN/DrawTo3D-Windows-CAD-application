@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import sys
 
-from PySide6.QtWidgets import QApplication
-
-from app.main_window import MainWindow
-from app.themes import apply_theme
-from core.logging_setup import setup_logging
-
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv if argv is None else argv
+    if len(argv) == 5 and argv[1] == "--convert-file":  # one drawing of a folder: no window (app.folder_check)
+        from app.folder_check import convert_one
+
+        return convert_one(*argv[2:5])
+    from PySide6.QtWidgets import QApplication
+
+    from app.main_window import MainWindow
+    from app.themes import apply_theme
+    from core.logging_setup import setup_logging
+
     log_file = setup_logging()
     app = QApplication(argv)
     app.setApplicationName("DrawTo3D")

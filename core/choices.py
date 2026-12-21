@@ -264,14 +264,13 @@ def questions(section) -> OpenSizes:
 
 def propose(document, progress=lambda p: None, cancelled=lambda: False) -> OpenSizes:
     """Read a loaded drawing up to the point where its sizes are known, without building anything."""
-    from core.pipeline import NotReadable, read_section, suggested_part
+    from core.pipeline import NotReadable, read_section, views_part
 
     progress(20)
     try:
         out = questions(read_section(document))
     except NotReadable as exc:
-        seen = suggested_part(document)
-        if seen is None or not seen.part.cuts:
+        if views_part(document) is None:
             raise
         log.warning("%s", exc)  # there is nothing to ask: the conversion builds the part from its views
         out = OpenSizes([], None)

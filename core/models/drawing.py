@@ -8,8 +8,9 @@ as PDF/Qt). DXF model space (y up) is flipped on import.
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 
 class SegmentKind(str, Enum):
@@ -80,6 +81,9 @@ class Page(BaseModel):
     source_dimensions: list[SourceDimension] = Field(default_factory=list)
     rotation: int = 0  # quarter turns (degrees) at which the PDF page is upright
     scanned: bool = False  # lines and text were recovered from a picture
+    _grey: Any = PrivateAttr(default=None)  # (picture, mm of a pixel) of a scan, for a last look at its numbers
+    _extra: Any = PrivateAttr(default=None)  # what that look found
+    _views: Any = PrivateAttr(default=None)  # [the part read from the views], once it was looked for
 
 
 class SourceKind(str, Enum):

@@ -41,7 +41,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.13.0"
+APP_VERSION = "0.14.0"
 PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
 OPEN_FILTER = (
     f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
@@ -193,6 +193,8 @@ class MainWindow(QMainWindow):
         self.act_hand = act("Enter by hand…", lambda: self.part_dialog())
         self.act_hand.setToolTip("Type the steps and holes of the part beside its drawing")
         self.act_hand.setEnabled(False)
+        self.act_folder = act("Convert a folder…", self.folder_dialog)
+        self.act_folder.setToolTip("Convert every drawing in a folder and list which ones need a look")
         tb.addSeparator()
         act("Fit", self.drawing_view.fit, "F")
         self.act_settings = act("Settings", self._settings_dialog)
@@ -202,6 +204,7 @@ class MainWindow(QMainWindow):
         m_file.addAction(self.act_convert)
         m_file.addAction(self.act_compare)
         m_file.addAction(self.act_hand)
+        m_file.addAction(self.act_folder)
         self.recent_menu = m_file.addMenu("Open recent")
         self._refresh_recent()
         m_file.addSeparator()
@@ -264,6 +267,40 @@ class MainWindow(QMainWindow):
         self._job.start()
 
     # ------------------------------------------------------------- convert
+    def folder_dialog(self) -> None:
+        """Convert all drawings of a folder and show what each one needs."""
+        from app.folder_check import OUT_NAME, check_folder, drawings_in
+
+        folder = QFileDialog.getExistingDirectory(self, "Folder with drawings", str(self.settings.value("folder", "")))
+        if not folder:
+            return
+        n = len(drawings_in(folder))
+        if not n:
+            QMessageBox.information(self, "Convert a folder", "There is no PDF, DXF or picture in this folder.")
+            return
+        ask = QMessageBox.question(
+            self,
+            "Convert a folder",
+            f"Convert {n} drawings? The models and a list go to the folder “{OUT_NAME}” inside it; "
+            "models already there under the same names are replaced.",
+        )
+        if ask != QMessageBox.Yes:
+            return
+        self.settings.setValue("folder", folder)
+        log.info("Converting %d drawings in %s ...", n, folder)
+        self._run_job(lambda rows: self._show_folder(folder, rows), "Converting the folder", check_folder, folder)
+
+    def _show_folder(self, folder: str, rows) -> None:
+        from app.widgets.folder_dialog import FolderDialog
+
+        self.folder_rows = rows
+        dlg = FolderDialog(folder, rows, self)
+        if dlg.exec() == FolderDialog.Accepted and dlg.chosen:
+            self._after_job = lambda: self.open_file(dlg.chosen)
+            if self._job is None:  # it ended while the list was open
+                then, self._after_job = self._after_job, None
+                then()
+
     def convert_dialog(self, compare: bool = False) -> None:
         if not getattr(self, "document", None) or self._job is not None:
             return
@@ -450,6 +487,7 @@ class MainWindow(QMainWindow):
         self.act_convert.setEnabled(False)
         self.act_compare.setEnabled(False)
         self.act_hand.setEnabled(False)
+        self.act_folder.setEnabled(False)
         self._job.start()
 
     def _on_job_failed(self, what: str, message: str) -> None:
@@ -589,6 +627,7 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.cancel_btn.setVisible(False)
         self.act_open.setEnabled(True)
+        self.act_folder.setEnabled(True)
         has_doc = getattr(self, "document", None) is not None
         self.act_convert.setEnabled(has_doc)
         self.act_compare.setEnabled(has_doc)

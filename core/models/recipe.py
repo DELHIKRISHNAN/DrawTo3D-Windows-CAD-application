@@ -50,15 +50,15 @@ class ScaleReference(BaseModel):
 
 
 class Cut(BaseModel):
-    """A straight hole or pocket along the axis, beside it or on it."""
+    """A straight hole or pocket along the axis, beside it or on it; a "boss" adds a round step before that end."""
 
-    shape: Literal["round", "hexagon"] = "round"
+    shape: Literal["round", "hexagon", "boss"] = "round"
     size: float  # Ø, or width across flats
     x: float = 0.0
     y: float = 0.0
     end: Literal["left", "right"] = "left"  # the end it is measured from
     start: float = 0.0  # distance from that end
-    depth: float = 0.0  # 0 = through
+    depth: float = 0.0  # 0 = through; the length of a boss
 
 
 class RevolvedPart(BaseModel):

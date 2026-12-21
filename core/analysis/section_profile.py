@@ -84,6 +84,7 @@ class SectionResult:
     measured: int = 0  # sizes taken from the outline because the sheet could not be read
     printed: list = field(default_factory=list)  # numbers on the sheet (a section measured without reading its Ø)
     as_drawn: bool = False  # some corners are neither fillets nor chamfers and were kept as drawn
+    turned: RevolvedPart | None = None  # the outline as drawn, when a hole in it was closed and cut instead
     not_built: str = ""  # holes seen in the views that a turned model does not have
     doubt: str = ""  # why this may be the wrong view or scale, when few of the printed sizes fit it
 
@@ -544,7 +545,7 @@ def _circle_fit(pts: np.ndarray):
     return c, float(np.sqrt(sol[2] + c @ c))
 
 
-def _profile_polygon(segs, axis_is_horizontal: bool, axis_pos: float, centre: float, scale: float) -> Polygon:
+def _profile_polygon(segs, axis_is_horizontal: bool, axis_pos: float, centre: float, scale: float, hatched=()) -> Polygon:
     """Material region on the r>0 side, in (z, r) mm."""
     lines = []
     for s in segs:
@@ -583,7 +584,41 @@ def _profile_polygon(segs, axis_is_horizontal: bool, axis_pos: float, centre: fl
     if not mats:
         raise SectionError("No closed section region found in the section view.")
     mats.sort(key=lambda p: -p.area)
+    if hatched:
+        whole = _join_hatched(
+            mats[0],
+            polys,
+            hatched,
+            lambda x, y: (
+                ((x - centre) / scale, (axis_pos - y) / scale)
+                if axis_is_horizontal
+                else ((centre - y) / scale, (x - axis_pos) / scale)
+            ),
+        )
+        mats = [whole] + [p for p in mats[1:] if whole.intersection(p).area < 0.5 * p.area]
     return mats[0], [p for p in mats[1:] if p.area > 0.05 * mats[0].area]
+
+
+def _join_hatched(main: Polygon, faces, hatched, to_zr) -> Polygon:
+    """``main`` with the faces a thread or edge line cuts off from it, when one hatched area covers them all."""
+    for h in hatched:
+        area = Polygon([to_zr(x, y) for x, y in h.exterior.coords], [[to_zr(x, y) for x, y in q.coords] for q in h.interiors])
+        area = area.buffer(0)
+        if area.intersection(main).area < 0.9 * main.area:
+            continue
+        rest = [f for f in faces if not f.equals(main) and area.intersection(f).area > 0.9 * f.area]
+        out, grown = main, True
+        while grown:
+            grown = False
+            for f in list(rest):
+                edge = out.boundary.intersection(f.boundary).length
+                if edge > 0.3:
+                    joined = unary_union([out, f])
+                    rest.remove(f)
+                    if joined.geom_type == "Polygon" and not joined.interiors:
+                        out, grown = joined, True
+        return out
+    return main
 
 
 def _split_profile(poly: Polygon, scale: float, rough: float = 0.0):
@@ -1239,7 +1274,12 @@ def _read_half(
             s.model_copy(update={"points": [(x, 2 * axis_pos - y) if horiz else (2 * axis_pos - x, y) for x, y in s.points]})
             for s in segs
         ]
-    poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
+    hatched = [] if is_bore else _materials(page)
+    if other_half:
+        hatched = [
+            Polygon([(x, 2 * axis_pos - y) if horiz else (2 * axis_pos - x, y) for x, y in h.exterior.coords]) for h in hatched
+        ]
+    poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale, hatched)
     # Is the view drawn to the stated scale?  Find the one factor that makes most dimensions
     # agree with the drawn geometry; correct the scale only when several independent dimensions agree.
     k, support, n_dims = _scale_correction(poly, dims)
@@ -1252,7 +1292,7 @@ def _read_half(
         paper = k
         scale *= k
         info.append(f"The scan is {100 * (k - 1):+.1f} % off the sheet's real size ({support} dimensions agree); corrected.")
-        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
+        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale, hatched)
         k = 1.0
     # lengths in a busy drawing fit a wrong scale by chance: it must not cost a Ø that fits as stated
     better = _matching_diameters(poly, dims, k) >= max(_matching_diameters(poly, dims, 1.0), 1)
@@ -1269,7 +1309,7 @@ def _read_half(
                 f"{support} of {n_dims} dimensions agree); the dimensions drive the model."
             )
         scale = new_scale
-        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale)
+        poly, others = _profile_polygon(half, horiz, axis_pos, centre, scale, hatched)
     poly = _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, info, notes, paper)
     if others:
         notes.append(f"{len(others)} further closed region(s) in the section were ignored; check the profile.")

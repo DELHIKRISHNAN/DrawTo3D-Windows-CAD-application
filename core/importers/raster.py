@@ -493,6 +493,8 @@ def read_page(
     page = Page(
         index=index, width_mm=gray.shape[1] * mm, height_mm=gray.shape[0] * mm, segments=segments, texts=spans, scanned=True
     )
+    if not text_only:
+        page._grey = (gray, mm)
     return page, warnings
 
 
