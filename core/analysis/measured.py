@@ -58,18 +58,20 @@ def agreement(diameters, lengths, numbers: list[Number], reach=lambda v: 0.08 + 
     return score
 
 
-def odd_scales(diameters, lengths, numbers: list[Number]) -> list[float]:
+def odd_scales(diameters, lengths, numbers: list[Number], reach: float = 0.004) -> list[float]:
     """Scales at which a diameter and a length both agree closely with printed sizes."""
     sure = [n.value for n in numbers if n.weight >= 1 and n.value > 5]
     of_d = {d / v for d in diameters if d > 5 for v in sure}
     of_l = np.array([x / v for x in lengths if x > 3 for v in sure])
-    return [k for k in of_d if len(of_l) and np.min(np.abs(of_l / k - 1)) < 0.004]
+    return [k for k in of_d if len(of_l) and np.min(np.abs(of_l / k - 1)) < reach]
 
 
 def measured_dimension(kind: DimKind, size: float, numbers: list[Number], coarse: bool) -> DimCandidate:
     """A size taken from the outline, worded for the table in which the user confirms it."""
     n = agreeing(size, numbers, (0.25 if coarse else 0.12) + 0.006 * size)
     value = n.value if n else round(size, 1 if coarse else 2)
+    if n is None and size > 5 and abs(size - round(size)) <= 0.001 * size:  # off by less than the lines are thick
+        value = float(round(size))
     sign = "Ø" if kind == DimKind.DIAMETER else ""
     raw = f"{sign}{value:g}" + (f"±{n.tol:g}" if n and n.tol else "")
     seen = f"{n.value:g} is printed on the sheet" if n else "no printed number was recognised for it"
@@ -79,6 +81,38 @@ def measured_dimension(kind: DimKind, size: float, numbers: list[Number], coarse
     doubt = f"{MEASURED} as {size:.2f}; {seen}"
     span = TextSpan(text=raw, bbox=(0, 0, 0, 0), origin=(0, 0), doubt=doubt)
     return DimCandidate(raw=raw, bbox=(0, 0, 0, 0), parsed=pd, confidence=0.5, spans=[span])
+
+
+def found_twice(d: DimCandidate, numbers: list[Number], coarse: bool) -> bool:
+    """Was the measured size also printed on the sheet, with decimals or limits, within the accuracy of the lines?"""
+    m = re.search(r" as (\d+\.\d+);", d.spans[0].doubt)
+    size = float(m.group(1)) if m else d.parsed.value
+    reach = 0.004 * size + (0.08 if coarse else 0.03)
+    return any(n.weight >= 1 and n.value == d.parsed.value and abs(n.value - size) <= reach for n in numbers)
+
+
+def is_round_view(segs, bb) -> bool:
+    """Is this a front view: a circle that fills its box?"""
+    half = np.array([bb[2] - bb[0], bb[3] - bb[1]]) / 2
+    if abs(half[0] - half[1]) > 0.06 * max(half):
+        return False
+    mid, r = np.array([(bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2]), float(max(half))
+    seen: set[int] = set()
+    for s in segs:
+        p = np.asarray(s.points, float)
+        p = np.vstack([np.linspace(a, b, 8) for a, b in zip(p[:-1], p[1:], strict=True)]) - mid
+        p = p[np.abs(np.hypot(p[:, 0], p[:, 1]) - r) < 0.04 * r]
+        seen |= set((np.degrees(np.arctan2(p[:, 1], p[:, 0])) % 360 // 10).astype(int))
+    return len(seen) >= 24
+
+
+def straight_share(poly) -> float:
+    """Share of an outline that runs along or across the axis"""
+    pts = np.array(poly.exterior.coords)
+    step = np.abs(np.diff(pts, axis=0))
+    step = step[(pts[:-1, 1] > 0.05) | (pts[1:, 1] > 0.05)]  # not the axis, where a solid part ends
+    size = np.hypot(step[:, 0], step[:, 1])
+    return float(size[(step.min(axis=1) < 0.05) & (size > 0.8)].sum() / max(size.sum(), 1e-9))
 
 
 def levels(poly) -> tuple[np.ndarray, np.ndarray]:

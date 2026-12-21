@@ -34,6 +34,7 @@ def normalise(text: str) -> str:
     t = re.sub(r"°\s*(±\s*[\d.]+)\s*°", r"°\1", t)  # 20° ±0.5° -> 20°±0.5
     t = re.sub(r"(?<=\d),(?=\d{1,3}(?!\d))", ".", t)  # decimal comma (ISO/European drawings): 20,2 -> 20.2
     t = re.sub(r"\s+", " ", t)
+    t = re.sub(r"^(Ø?\d+\.\d+) (0\.\d{1,2})$", r"\1 ±\2", t)  # the ± is drawn, not written
     t = re.sub(r"^([^()]*\d[^()]*?)\s*\((\d+)\s*X\)$", r"\2X \1", t)  # "R0.5 (4X)" -> "4X R0.5"
     return t
 

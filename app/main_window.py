@@ -41,7 +41,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.12.0"
+APP_VERSION = "0.13.0"
 PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
 OPEN_FILTER = (
     f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
@@ -513,6 +513,15 @@ class MainWindow(QMainWindow):
             by_hand = box.addButton("Enter the part by hand…", QMessageBox.ActionRole)
             box.exec()
             if box.clickedButton() is by_hand:
+                if self._job is None:
+                    self.part_dialog()
+                else:
+                    self._after_job = self.part_dialog
+        elif res.suggested:
+            box = QMessageBox(QMessageBox.Warning, "Model made from measured sizes", text, QMessageBox.Ok, self)
+            fix = box.addButton("Correct the sizes…", QMessageBox.ActionRole)
+            box.exec()
+            if box.clickedButton() is fix:
                 if self._job is None:
                     self.part_dialog()
                 else:

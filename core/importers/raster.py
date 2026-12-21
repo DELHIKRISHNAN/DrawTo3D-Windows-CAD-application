@@ -17,6 +17,7 @@ from PIL import Image
 from scipy import ndimage as ndi
 
 from core.importers import ocr, trace
+from core.importers.second_look import look_again
 from core.models.drawing import Page, TextSpan
 
 log = logging.getLogger(__name__)
@@ -478,7 +479,7 @@ def read_page(
     _vote(rows)
     spans, used = _spans(rows, words, mm, _heights(rows))
     log.info("Scan: %d characters in %d rows, %d words", len(glyphs), len(rows), len(spans))
-    spans = [_frame(t, ink, mm) for t in spans]
+    spans = [_frame(t, ink, mm) for t in look_again(gray, spans, mm)]
     segments, skew = [], 0.0
     if not text_only:
         lines = np.ones(n + 1, bool)

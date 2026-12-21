@@ -44,17 +44,54 @@ def suggest(page: Page, sheet_scale: float = 1.0, first_angle: bool = False) -> 
     numbers = ms.printed_numbers(page)
     page = _round(page)
     best = None
+    cut = _hatched(page)
     for turned in (False, True):  # the section stands beside the round view, or above / below it
         pts, width = _lines(page, turned)
         rings = _rings(page, turned)
         for view in _views(rings, pts):
             for sec in _sections(view[0], pts, width):
+                sec, hatched = _within_hatching(sec, view[0], cut, turned)
                 got = _read(page, view, sec, pts, width, rings, numbers, sheet_scale, turned, first_angle)
+                if got and hatched:
+                    got.score += 3
                 if got and (best is None or got.score > best.score):
                     best = got
     if best:
         log.debug("Suggested part (%.1f): %s", best.score, best.part)
     return best
+
+
+def _hatched(page: Page) -> list[tuple[float, float, float, float]]:
+    """Bounds of the hatched walls; not of a region that is only the frame around others."""
+    from core.analysis.section_profile import _materials
+
+    boxes = [p.bounds for p in _materials(page) if p.area > 8]
+
+    def holds(a, b):
+        return a[0] <= b[0] + 0.1 and a[1] <= b[1] + 0.1 and a[2] >= b[2] - 0.1 and a[3] >= b[3] - 0.1
+
+    size = lambda b: (b[2] - b[0]) * (b[3] - b[1])  # noqa: E731
+    return [a for a in boxes if not any(size(a) > 1.1 * size(b) and holds(a, b) for b in boxes)]
+
+
+def _within_hatching(sec, big, cut, turned: bool):
+    """(the section without faces beyond its hatched walls, was it hatched): extension lines look like faces too"""
+    x0, x1, faces = sec
+    walls = [(b[1], b[0], b[3], b[2]) if turned else b for b in cut]
+    mine = [b for b in walls if b[1] > big.y - big.r - 0.5 and b[3] < big.y + big.r + 0.5 and x0 - 0.5 < b[0] and b[2] < x1 + 0.5]
+    above, below = any(b[1] < big.y for b in mine), any(b[3] > big.y for b in mine)
+    if not (above and below):
+        return sec, False
+    lo, hi = min(b[0] for b in mine), max(b[2] for b in mine)
+    keep = [f for f in faces if lo - 0.3 <= f[0] <= hi + 0.3]
+    if len(keep) < 2 or keep[-1][0] - keep[0][0] < 0.9 * (hi - lo):
+        return sec, False
+    # where the end of a wall is chamfered, its face is short and may have been passed over
+    if keep[0][0] - lo > 0.15:
+        keep = [(lo, keep[0][1]), *keep]
+    if hi - keep[-1][0] > 0.15:
+        keep = [*keep, (hi, keep[-1][1])]
+    return (keep[0][0], keep[-1][0], keep), True
 
 
 def _round(page: Page) -> Page:
@@ -392,7 +429,10 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
             end, depth = "left", 0.0
             if got:
                 lo, hi = got[0] - x0, x1 - got[1]
-                if lo < 0.35 <= hi:
+                skin = max(0.35, min(1.2, 0.03 * (x1 - x0)))  # the lines of a hole stop at its chamfer
+                if max(lo, hi) < skin:
+                    where += "; through"
+                elif lo < 0.35 <= hi:
                     depth, wz = size(got[1] - x0)
                     where += f"; depth {wz}"
                 elif hi < 0.35 <= lo:
@@ -408,6 +448,7 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
                  and math.hypot(c.x - x, c.y - y) < 0.35), None)  # fmt: skip
             if same is None:
                 cuts.append((Cut(shape="hexagon" if h.hexagon else "round", size=d, x=x, y=y, end=end, depth=depth), where))
+    cuts = _without_rims(cuts)
     inside, why_in = _bore_steps(bore, x1 - x0, total, size)
     part = PartInput(
         outside=outside, inside=inside, cuts=[c for c, _ in cuts], edges=_edges(page, turned, big, x0, x1, steps, size)
@@ -421,6 +462,20 @@ def _read(page, view, sec, pts, wide, rings, numbers, sheet_scale, turned, first
         return None
     score = fit + 2 * len(cuts) + 2 * len(inside) + len(outside)
     return Suggestion(part, why_out, why_in, [w for _, w in cuts], score)
+
+
+def _without_rims(cuts):
+    """Without the second circle around a hole: its chamfer or its thread, not a hole of its own."""
+    out = []
+    for c, why in cuts:
+        rim = any(
+            b is not c and b.shape == c.shape == "round" and math.hypot(b.x - c.x, b.y - c.y) < 0.1
+            and 0 < c.size - b.size < 0.25 * b.size + 0.4
+            for b, _ in cuts
+        ) and "depth is not shown" in why  # fmt: skip
+        if not rim:
+            out.append((c, why))
+    return out
 
 
 def _true_radius(pts: np.ndarray, y: float, r: float, lo: float, hi: float) -> float:

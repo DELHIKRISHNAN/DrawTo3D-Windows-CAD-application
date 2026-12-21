@@ -98,6 +98,7 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
     result: dict = {"ok": False, "frozen": bool(getattr(sys, "frozen", False))}
     for name in ("information", "warning", "critical"):  # nobody is there to press OK
         setattr(QMessageBox, name, staticmethod(lambda *a, **k: QMessageBox.Ok))
+    QMessageBox.exec = lambda self: QMessageBox.Ok
     try:
         src = Path(drawing) if drawing else sample_drawing()
         win.open_file(str(src), blocking=True)
@@ -131,7 +132,8 @@ def run(app, win, out_dir: str, drawing: str | None = None) -> int:
         win.grab().save(str(out / "selftest_window.png"))
         result["step_material"] = _step_has_material(win, out)
         result["picture"] = _picture_works(win, out)
-        result["ok"] = result["verdict"] in ("PASS", "PASS WITH CHECKS") and result["view_3d"] and result["linked_widths"]
+        good = result["verdict"] in ("PASS", "PASS WITH CHECKS") or (res.suggested and result["verdict"] == "NOT CHECKED")
+        result["ok"] = good and result["view_3d"] and result["linked_widths"]
         result["ok"] = result["ok"] and result["step_material"] and not result["scan"].startswith("volume")
         result["ok"] = result["ok"] and not result["picture"].startswith("failed")
     except Exception:  # noqa: BLE001 - the report must be written whatever happens

@@ -239,8 +239,38 @@ def parse_general_tolerances(rows: list[str]) -> GeneralTolerances:
     return gt
 
 
+def mass_cell_kg(page: Page) -> float | None:
+    """Weight from a cell of the title block, "WEIGHT (GR) | 75": the number right of or below its label."""
+    label = re.compile(
+        r"(?:GEWICHT\s*/\s*)?WEIGHT\s*(?:\(\s*(GR?|GMS?|KGS?)\.?\s*\))?\s*:?\s*(\d+(?:[.,]\d+)?)?\s*(GR?|GMS?|KGS?)?\.?"
+    )
+    number = re.compile(r"(\d+(?:[.,]\d+)?)\s*(GR?|GMS?|GRAMS?|KGS?)?\.?")
+    for t in page.texts:
+        m = label.fullmatch(t.text.strip().upper())
+        if not m:
+            continue
+        unit, value = m.group(1) or m.group(3), m.group(2)
+        if value is None:
+            near = []
+            for q in page.texts:
+                n = number.fullmatch(q.text.strip().upper())
+                right, below = q.bbox[0] - t.bbox[0], q.cy - t.cy
+                if n and q is not t and 0 <= right < 50 and -2 < below < 7:
+                    near.append((right + 3 * abs(below), n))
+            if not near:
+                continue
+            n = min(near, key=lambda f: f[0])[1]
+            value, unit = n.group(1), unit or n.group(2)
+        v = float(value.replace(",", "."))
+        if v > 0 and (unit or v >= 5):  # without a unit: sheets with this cell state grams
+            return v if unit and unit.startswith("K") else v / 1000
+    return None
+
+
 def parse_mass_kg(rows: list[str]) -> float | None:
     for row in rows:
+        if re.search(r"\bWEIGHT\s+WAS\b", row.upper()):
+            continue  # a revision note names the old weight
         m = re.search(
             r"\b(?:MASS|WEIGHT|WT\.?)(?:\s+[A-Z]+){0,3}\s*[:=]?\s*" + NUM + r"\s*(KGS?|G|GMS?|GRAMS?|LBS?|LB)?\b", row.upper()
         )
@@ -270,7 +300,7 @@ def parse_title_block(page: Page) -> TitleBlock:
     tb.material = find_field(page, "material")
     tb.finish = find_field(page, "finish")
     tb.sheet_scale = parse_scale(find_field(page, "scale", exclude=r"VIEW|DETAIL|SECT"))
-    tb.mass_kg = parse_mass_kg(row_texts)
+    tb.mass_kg = mass_cell_kg(page) or parse_mass_kg(row_texts)
     tb.general_tolerances = parse_general_tolerances(row_texts)
 
     units = parse_units(full)

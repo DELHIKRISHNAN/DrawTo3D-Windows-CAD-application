@@ -8,7 +8,7 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.12.0):**
+**Status (v0.13.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -21,8 +21,14 @@ listed for review instead of being guessed silently.
 - When no section can be used, a form beside the drawing lets you **enter the part by hand**: steps outside and inside,
   an off-centre bore, round and hexagonal holes, rounded or bevelled rims. The app measures the round views and their
   section and fills the form in; it says for each size where it comes from. Such a model is always marked as not compared with the drawing.
-- Not read reliably: assemblies, prismatic parts, shafts drawn without a section view, and drawings pasted into a PDF as a
-  small picture. These lead to the questions or the form above; the app does not guess.
+- A sheet that cannot be read but whose views show the part clearly still gives a model, built from the measured views and
+  marked **not checked**, with a button to correct its sizes.
+- Relief grooves, thread ends and other corners that are neither fillets nor chamfers are kept as they are drawn.
+- Numbers of a scan that were read only in part are enlarged and read a second time.
+- The weight in the title block is compared with the model, also when it stands in a cell of its own.
+- Holes beside the axis and hexagon sockets that a turned model leaves out are listed; such a model is never a clean pass.
+- Of an assembly, the one part whose section was read is built, and the app says so.
+- Not read reliably: prismatic parts, coarse or worn scans, and drawings pasted into a PDF as a small picture. These lead to the questions or the form above; the app does not guess.
 - Scanned drawings (picture PDFs, PNG, JPG, TIF, BMP) are read on your computer, see
   [Scanned drawings](#scanned-drawings).
 - Prismatic parts and AI-assist are still to come.

@@ -33,6 +33,7 @@ class ConversionResult:
     section: object = None  # SectionResult the model was built from (for verification)
     verification: dict | None = None  # strict check of the model against its drawing
     product_name: str = ""
+    suggested: bool = False  # built from sizes measured on the views, because the sheet could not be read
     look: object = None  # core.materials.Material the STEP file was written with
 
     def save_step(self, path: str | Path, look=None) -> Path:
@@ -125,10 +126,20 @@ def read_section(doc, values: dict[str, float] | None = None):
     sheet_scale = tb.sheet_scale[0] / tb.sheet_scale[1] if tb and tb.sheet_scale else 1.0
     try:
         sec = section_to_part(doc.pages[0], sheet_scale, values=values, accept=lambda sec: _passes(sec, tb, doc.pages[0]))
-        if sec.measured and (seen := suggested_part(doc)) and seen.part.cuts:
-            raise NotReadable(
-                "The sizes on this sheet could not be read reliably, and the part has holes beside its axis. "
-                "The app measured the part on its views instead."
+        seen = suggested_part(doc)
+        if sec.measured and seen and seen.part.cuts:
+            if not _spans_the_sheet(sec, doc.pages[0]):
+                raise NotReadable(
+                    "The sizes on this sheet could not be read reliably, and the part has holes beside its axis. "
+                    "The app measured the part on its views instead."
+                )
+            sec.doubt = ""
+        sec.not_built = _not_built(sec, seen)
+        if sec.not_built:
+            sec.part.notes.insert(0, sec.not_built)
+        if sec.measured and _item_rows(doc.pages[0]) > 1:
+            sec.part.notes.insert(
+                0, "The sheet shows an assembly. The model is the one part whose section was read, not all of them."
             )
         return sec
     except SectionError as exc:
@@ -138,6 +149,83 @@ def read_section(doc, values: dict[str, float] | None = None):
         if pasted:
             raise NotReadable(f"The app could not read this drawing by itself. {pasted}") from exc
         raise NotReadable(f"The app could not read this drawing by itself. {exc}") from exc
+
+
+def _spans_the_sheet(sec, page) -> bool:
+    """Is the largest printed Ø its outside, and its length printed as well?  Then the right view was measured."""
+    from core.analysis.dim_parse import DimKind
+    from core.analysis.section_profile import drawing_dimensions
+
+    dims = [d.parsed for d in drawing_dimensions(page) if d.parsed.value and not d.parsed.is_reference]
+    largest = max((p.value for p in dims if p.kind == DimKind.DIAMETER), default=0.0)
+    ring = [q for s in sec.part.segments for q in (s.start, s.end)]
+    across, along = 2 * max(r for _, r in ring), max(z for z, _ in ring) - min(z for z, _ in ring)
+    lengths = [p.value for p in dims if p.kind == DimKind.LINEAR and p.value > 5]
+    return largest > 5 and abs(across - largest) < 0.05 and any(abs(along - v) < 0.05 for v in lengths)
+
+
+def _not_built(sec, seen) -> str:
+    """Holes in the views that the turned model leaves out, as a sentence for the user"""
+    if seen is None or seen.score <= 0:
+        return ""
+    off = sec.part.bore_offset
+    left_out = [
+        c
+        for c in seen.part.cuts
+        if c.shape != "round" or (max(abs(c.x), abs(c.y)) > 0.3 and abs((c.x**2 + c.y**2) ** 0.5 - off) > 0.3)
+    ]
+    if not left_out:
+        return ""
+    across = 2 * max(q for g in sec.part.segments for q in (g.start[1], g.end[1]))
+    if abs(max(d for d, _ in seen.part.outside) - across) > 0.02 * across:  # the views were measured at another scale
+        return "Holes or keyways beside the axis are drawn, but they are not in this turned model. Add them in your CAD program."
+    kinds: dict[str, int] = {}
+    for c in left_out:
+        name = f"hexagon {c.size:g}" if c.shape == "hexagon" else f"hole Ø{c.size:g} beside the axis"
+        kinds[name] = kinds.get(name, 0) + 1
+    what = ", ".join(f"{n} x {k}" for k, n in kinds.items())
+    return f"Seen in the views but not in this turned model: {what} (measured). Add them in your CAD program if you need them."
+
+
+def _item_rows(page) -> int:
+    """Rows of a parts list on the sheet (0 when it has none)"""
+    head = next((t for t in page.texts if t.text.strip().upper() in ("QTY", "QTY.", "QUANTITY")), None)
+    if head is None:
+        return 0
+    return sum(t.text.strip().isdigit() and abs(t.cx - head.cx) < 8 and 0 < t.cy - head.cy < 60 for t in page.texts)
+
+
+MEASURED_ONLY = (
+    "The app could not read this sheet, so it measured the part on its views. "
+    "No size was confirmed: compare every size with the sheet before you use the model."
+)
+
+
+def _from_the_views(doc, step_path, look, progress, cancelled) -> ConversionResult | None:
+    """A model of a sheet that cannot be read, when its views show the part clearly enough; never called checked."""
+    from core.manual import InputError, build_by_hand
+
+    got = suggested_part(doc)
+    if got is None or not got.part.cuts:
+        return None
+    try:
+        res = build_by_hand(doc, got.part, step_path, look, progress, cancelled)
+    except InputError as exc:
+        log.debug("The measured part could not be built: %s", exc)
+        return None
+    res.suggested = True
+    part = res.recipe.revolved
+    part.source = "measured on the views"
+    rows = [f"Outside Ø{d:g} x {n:g}: {w}." for (d, n), w in zip(got.part.outside, got.outside, strict=False)]
+    rows += [f"Inside Ø{d:g} x {n:g}: {w}." for (d, n), w in zip(got.part.inside, got.inside, strict=False) if d]
+    rows += [
+        f"{c.shape.capitalize()} {c.size:g} at {c.x:g}, {c.y:g}: {w}." for c, w in zip(got.part.cuts, got.holes, strict=False)
+    ]
+    part.notes = [MEASURED_ONLY, *rows]
+    from core.manual import NOT_COMPARED
+
+    res.verification["reason"] = res.verification["reason"].replace(NOT_COMPARED, MEASURED_ONLY)
+    return res
 
 
 def convert(
@@ -165,7 +253,15 @@ def convert(
 
     t1 = time.perf_counter()
     dim_use: list[dict] = []
-    sec = read_section(doc, values)
+    try:
+        sec = read_section(doc, values)
+    except NotReadable as exc:
+        res = _from_the_views(doc, step_path, look, progress, cancelled)
+        if res is None:
+            raise
+        log.warning("%s", exc)
+        res.timings["total"] = time.perf_counter() - t0
+        return res
     part = sec.part
     for k, d in enumerate(sec.dims):
         pd = d.parsed

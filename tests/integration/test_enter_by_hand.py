@@ -76,8 +76,9 @@ def test_lost_diameter_signs_lead_to_questions(tmp_path):
     measured = {q.suggested: q for q in asked if q.measured}
     assert {BODY, HEAD, BORE, LENGTH} <= set(measured)
     assert all(q.must_confirm for q in measured.values())
-    unconfirmed = read_section(doc)
-    assert "nobody has confirmed" in unconfirmed.doubt
+    unconfirmed = read_section(doc)  # every size was measured and also found on the sheet
+    assert not unconfirmed.doubt and unconfirmed.measured
+    assert "Compare the others" in unconfirmed.part.notes[0]
     sure = read_section(doc, {q.key: q.suggested for q in asked})
     assert not sure.doubt
     assert build_revolved(sure.part).Volume() == pytest.approx(truth(), rel=1e-3)
@@ -167,3 +168,9 @@ def test_confirmed_measurements_are_never_a_clean_pass(tmp_path, monkeypatch):
     res = convert(doc.source_path, values={q.key: q.suggested for q in asked})
     assert res.verification["verdict"] == "PASS WITH CHECKS"
     assert any("not read from it" in r for r in reasons(res.verification))
+
+
+def test_sizes_that_are_not_on_the_sheet_still_need_the_user(tmp_path):
+    doc = _unreadable(tmp_path)
+    doc.pages[0].texts = [t for t in doc.pages[0].texts if not any(c.isdigit() for c in t.text)]
+    assert "nobody has confirmed" in read_section(doc).doubt

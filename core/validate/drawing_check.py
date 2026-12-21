@@ -63,7 +63,7 @@ def reasons(v: dict) -> list[str]:
         out.append(v["doubt"])
     if v.get("measured"):
         out.append(
-            f"{v['measured']} sizes were measured on the drawing and confirmed by you, not read from it. This check cannot "
+            f"{v['measured']} sizes were measured on the drawing, not read from it. This check cannot "
             "tell whether they are the printed ones: compare the shape and every size with the sheet."
         )
     n = v["dimension_summary"]
@@ -73,6 +73,8 @@ def reasons(v: dict) -> list[str]:
     if n["UNVERIFIED"]:
         text += f", {n['UNVERIFIED']} not checked (not tied to a feature of the model)"
     out.append(text + ".")
+    if v.get("not_built"):
+        out.append(v["not_built"])
     m = v["mass"]
     if m["drawing_kg"] is None:
         out.append("Weight: none stated on the drawing.")
@@ -80,7 +82,10 @@ def reasons(v: dict) -> list[str]:
         out.append(f"Weight: the drawing says {m['drawing_kg']:g} kg, but the material is unknown.")
     else:
         tail = "" if m["status"] == "PASS" else "; check the material and the stated weight"
-        out.append(f"Weight: model {m['model_kg']:.3f} kg, drawing {m['drawing_kg']:g} kg ({m['diff_pct']:+.1f}%){tail}.")
+        if_steel = " if it is steel" if m.get("assumed") else ""
+        out.append(
+            f"Weight: model {m['model_kg']:.3f} kg{if_steel}, drawing {m['drawing_kg']:g} kg ({m['diff_pct']:+.1f}%){tail}."
+        )
     return out
 
 
@@ -289,9 +294,9 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=
 
 # ----------------------------------------------------------------------------- mass
 def stated_mass_kg(page) -> float | None:
-    from core.analysis.titleblock import group_rows, parse_mass_kg
+    from core.analysis.titleblock import group_rows, mass_cell_kg, parse_mass_kg
 
-    return parse_mass_kg([r.text for r in group_rows(page.texts)])
+    return mass_cell_kg(page) or parse_mass_kg([r.text for r in group_rows(page.texts)])
 
 
 # ----------------------------------------------------------------------------- all
@@ -357,6 +362,9 @@ def verify(res, page=None) -> dict:
     out["dimension_summary"] = n
     mass_model = res.checks.get("mass_kg")
     stated = stated_mass_kg(page) if page is not None else res.checks.get("title_block_mass_kg")
+    steel = not mass_model and bool(stated)
+    if steel:  # the material stands in the notes; nearly all of these parts are steel, and the text says so
+        mass_model = solid.Volume() * 7.85e-6
     if mass_model and stated:
         diff = 100 * (mass_model - stated) / stated
         out["mass"] = {
@@ -364,6 +372,7 @@ def verify(res, page=None) -> dict:
             "model_kg": round(mass_model, 4),
             "drawing_kg": stated,
             "diff_pct": round(diff, 2),
+            **({"assumed": "steel"} if steel else {}),
         }
     else:
         out["mass"] = {"status": "UNVERIFIED", "model_kg": mass_model, "drawing_kg": stated}
@@ -379,6 +388,9 @@ def verify(res, page=None) -> dict:
         checks.append("CHECK")
     if getattr(sec, "measured", 0):  # the model was built from the outline, so agreeing with it proves little
         out["measured"] = sec.measured
+        checks.append("CHECK")
+    if getattr(sec, "not_built", ""):
+        out["not_built"] = sec.not_built
         checks.append("CHECK")
     out["verdict"] = "FAIL" if fails else ("PASS" if all(c == "PASS" for c in checks) else "PASS WITH CHECKS")
     return out

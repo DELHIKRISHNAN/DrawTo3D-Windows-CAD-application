@@ -28,6 +28,7 @@ import numpy as np
 from shapely.geometry import LineString, MultiLineString, Polygon
 from shapely.ops import polygonize, unary_union
 
+from core.analysis.as_drawn import Stretch, misses, outline_of
 from core.analysis.dim_parse import DimCandidate, collect_dimensions, normalise
 from core.annotations import Placed, printed_text
 from core.chain import Chain
@@ -55,6 +56,7 @@ class Corner:
     kind: str  # sharp | chamfer | fillet
     size: float = 0.0  # chamfer leg or fillet radius (mm, measured then solved)
     measured: float = 0.0
+    piece: int = -1  # index of the drawn piece
 
 
 @dataclass
@@ -81,6 +83,8 @@ class SectionResult:
     offset_dim: int = -1  # the dimension that gives the distance of its axis
     measured: int = 0  # sizes taken from the outline because the sheet could not be read
     printed: list = field(default_factory=list)  # numbers on the sheet (a section measured without reading its Ø)
+    as_drawn: bool = False  # some corners are neither fillets nor chamfers and were kept as drawn
+    not_built: str = ""  # holes seen in the views that a turned model does not have
     doubt: str = ""  # why this may be the wrong view or scale, when few of the printed sizes fit it
 
 
@@ -410,6 +414,10 @@ def _apply_detail_views(page, segs, bb, horiz, axis_pos, centre, scale, poly, in
     if not placed:
         return poly
     new = dvw.merge(poly, placed, 0.2 if page.scanned else 0.0)
+    moved = new.symmetric_difference(poly).area / max(poly.area, 1e-9) if new.is_valid else 1.0
+    if moved > 0.04:  # a detail makes edges finer, it does not move a wall
+        notes.append(f"The enlarged views were not used: they would change {100 * moved:.0f} % of the section.")
+        return poly
     for dv in placed:
         if dv.used and dv.note.startswith("changed"):
             notes.append(
@@ -972,6 +980,8 @@ def _measure(page: Page, sheet_scale: float, exclude_boxes, material, values) ->
 
     numbers = ms.printed_numbers(page)
     big = [n for n in numbers if n.value > 8 and n.weight >= 1]
+    marked = [d.parsed.value for d in drawing_dimensions(page, exclude_boxes) if d.parsed.kind == DimKind.DIAMETER]
+    largest = max((v for v in marked if v), default=0.0)
     views = [(segs, bb, 3.0) for segs, bb in _hatched_views(page)]
     views += [(segs, bb, 2.0) for segs, bb, _ in _from_one_half(page, [bb for _, bb, _ in views])]
     try:
@@ -986,6 +996,8 @@ def _measure(page: Page, sheet_scale: float, exclude_boxes, material, values) ->
     for segs, bb, bonus in views:
         if min(bb[2] - bb[0], bb[3] - bb[1]) < 6 or bb[2] - bb[0] > 0.6 * page.width_mm or bb[3] - bb[1] > 0.7 * page.height_mm:
             continue
+        if ms.is_round_view(segs, bb):
+            continue
         for horiz in (True, False):
             mid = ((bb[0] + bb[2]) / 2, (bb[1] + bb[3]) / 2)
             axis_pos, centre = (mid[1], mid[0]) if horiz else mid
@@ -994,13 +1006,13 @@ def _measure(page: Page, sheet_scale: float, exclude_boxes, material, values) ->
             except SectionError:
                 continue
             rr, zz = ms.levels(poly)
-            if not len(rr) or len(zz) < 2:
-                continue
+            if not len(rr) or len(zz) < 2 or (bonus < 2 and ms.straight_share(poly) < 0.35):
+                continue  # mostly curves: a round front view, not a section
             # the hatched walls of a section lie on both sides of its axis, not across it
             apart = 2.0 if bonus >= 2 and poly.bounds[1] > 0.3 else 0.0
             lengths = (zz - zz[0])[1:]
             # a sheet printed to fit other paper has an odd scale: the one at which a Ø and a length both agree
-            odd = [k for k in ms.odd_scales(2 * rr, lengths, numbers) if 0.1 < k < 12]
+            odd = [k for k in ms.odd_scales(2 * rr, lengths, numbers, 0.01 if page.scanned else 0.004) if 0.1 < k < 12]
             for ratio in dict.fromkeys((sheet_scale, *SCALES, *odd)):
                 stated = ratio == sheet_scale
                 if bonus < 2 and not ms.agreement(2 * rr / ratio, [], big):
@@ -1009,7 +1021,9 @@ def _measure(page: Page, sheet_scale: float, exclude_boxes, material, values) ->
                 fits = ms.agreement(2 * rr / ratio, lengths / ratio, numbers if stated else big) - (0 if ratio in SCALES else 2)
                 # nothing printed agrees at the stated scale: the sheet was probably printed at another size
                 trust = (3.5 if fits > 0 else 1.5) * stated
-                found.append((fits + bonus + apart + trust, len(found), segs, bb, ratio, horiz, rr, zz))
+                found.append(
+                    (fits + bonus + apart + trust + _outermost(rr, ratio, largest), len(found), segs, bb, ratio, horiz, rr, zz)
+                )
     found.sort(key=lambda f: (-f[0], f[1]))
     for f in found[:8]:
         log.debug("Measured view %s at %g: %.2f", [round(v) for v in f[3]], f[4], f[0])
@@ -1047,11 +1061,24 @@ def _measure(page: Page, sheet_scale: float, exclude_boxes, material, values) ->
             continue
         got.printed = numbers
         got.measured = sum(1 for d in dims if d.parsed.unclear)
+        # a size that was measured and is also printed on the sheet has been found twice
+        twice = [d.parsed.kind for d in dims if d.parsed.chosen is None and ms.found_twice(d, numbers, page.scanned)]
         open_ = sum(1 for d in dims if d.parsed.chosen is None)
-        if open_:
+        if {DimKind.DIAMETER, DimKind.LINEAR} <= set(twice) and len(twice) >= max(2, 0.5 * open_):
+            got.part.notes.insert(
+                0,
+                f"The sizes were measured on the drawing; {len(twice)} of {len(dims)} are also printed on the sheet. "
+                "Compare the others with the sheet.",
+            )
+        elif open_:
             got.doubt = f"{open_} sizes were measured on the drawing, not read from it, and nobody has confirmed them."
         return got
     raise problem
+
+
+def _outermost(rr: np.ndarray, ratio: float, largest: float) -> float:
+    """Bonus for a view whose outside is the largest Ø on the sheet: small sizes fit something at many scales."""
+    return 3.0 if largest > 5 and abs(2 * rr.max() / ratio - largest) < 0.05 + 0.002 * largest else 0.0
 
 
 def _other_views(page: Page, sheet_scale: float, exclude_boxes, most: int = 6):
@@ -1105,7 +1132,10 @@ def _other_views(page: Page, sheet_scale: float, exclude_boxes, most: int = 6):
                 n_lin = len({p.value for p in lin if near(dz / ratio, p)})
                 big_enough = 2 * pts[:, 1].max() / ratio > 0.6 * max(p.value for p in dia)
                 if big_enough and n_dia and n_dia + n_lin >= 2:
-                    found.append((3 * n_dia + n_lin + bonus + 1.5 * (ratio == sheet_scale), len(found), segs, bb, ratio, horiz))
+                    top = _outermost(rr, ratio, max(p.value for p in dia))
+                    found.append(
+                        (3 * n_dia + n_lin + bonus + top + 1.5 * (ratio == sheet_scale), len(found), segs, bb, ratio, horiz)
+                    )
     found.sort(key=lambda f: (-f[0], f[1]))
     out = []
     for _, _, segs, bb, ratio, horiz in found[:most]:
@@ -1122,7 +1152,7 @@ def _explained(res: SectionResult) -> float:
     if not built.is_valid:  # the outline crosses itself
         return -100.0
     off = built.symmetric_difference(res.drawn_profile).area / max(res.drawn_profile.area, 1e-9)
-    return driving - 0.5 * sum("is not dimensioned" in n for n in res.part.notes) - 100 * max(off - 0.02, 0)
+    return driving - 2.0 * res.as_drawn - 0.5 * sum("is not dimensioned" in n for n in res.part.notes) - 100 * max(off - 0.02, 0)
 
 
 def _read_half(
@@ -1268,10 +1298,11 @@ def _read_half(
             is_45 = abs(leg[0] - leg[1]) < 0.15 * max(leg)  # shallower cuts (lead-in tapers) keep their own angle
             if o == "slanted" and L < cham_max * 1.5 and square_corner and is_45 and not is_bore:  # a bore widens there
                 d = np.abs(np.subtract(p[2], p[1]))
-                pending = Corner("chamfer", measured=float(min(d)) if abs(d[0] - d[1]) < 0.2 * L else L / math.sqrt(2))
+                size = float(min(d)) if abs(d[0] - d[1]) < 0.2 * L else L / math.sqrt(2)
+                pending = Corner("chamfer", measured=size, piece=idx)
                 continue
             if page.scanned and o == "slanted" and square_corner and L * scale < 0.8 and min(leg) > 0.5 * max(leg):
-                pending = Corner("fillet", measured=float(max(leg)))  # a tiny rounded corner that was traced crooked
+                pending = Corner("fillet", measured=float(max(leg)), piece=idx)  # a tiny rounded corner that was traced crooked
                 continue
             if mains:
                 treat_after.append(pending)
@@ -1279,7 +1310,7 @@ def _read_half(
             mains.append(MainLine(o, tuple(p[1]), tuple(p[2])))
         else:
             c, r = _circle_fit(p[1])
-            pending = Corner("fillet", measured=r)
+            pending = Corner("fillet", measured=r, piece=idx)
     treat_after.append(pending)  # between last and first
     if len(mains) < 3:
         raise SectionError("Section profile has fewer than three main sides.")
@@ -1348,6 +1379,9 @@ def _read_half(
             e = min(abs(abs(zm[j] - zm[i]) - pd.value) for i in range(len(zm)) for j in range(i + 1, len(zm)))
             if e < loose(pd.value):
                 errs.append(e)
+    if not errs and not page.scanned and given is None:  # many sheets state every size without limits the app can pair
+        gaps = [float(np.min(np.abs(rm - d.parsed.value / 2))) for d in dia if d.confidence >= 0.8 and len(rm)]
+        errs = [e for e in gaps if e < 0.05] if sum(e < 0.05 for e in gaps) >= 2 else []
     accuracy = float(np.median(errs)) if errs else None
     if accuracy is None:
         tol_bind = loose
@@ -1673,73 +1707,121 @@ def _read_half(
     def corner(a: MainLine, b: MainLine):
         return _intersect(line_of(a), line_of(b))
 
-    pts = [corner(mains[i - 1], mains[i]) for i in range(len(mains))]  # start corner of mains[i]
     # How far did the dimensions move the sides?  Corners beyond that mean the outline was misread.
     move_z = float(np.max(np.abs(zs - (zm - z_off)))) if len(zm) else 0.0
     move_r = float(np.max(np.abs(rs - rm))) if len(rm) else 0.0
     shift = math.hypot(move_z, move_r)
-    z0, r0, z1, r1 = poly.bounds
-    room = 2.0 + 2 * shift
-    for z, r in pts:
-        if not (z0 - z_off - room <= z <= z1 - z_off + room and r0 - room <= r <= r1 + room):
-            raise SectionError(
-                f"The section outline could not be rebuilt: a corner fell at z={z:.1f}, r={r:.1f}, outside the drawn view."
-            )
-    segs_out: list[ProfileSegment] = []
-    n = len(mains)
-    # corner i sits at the start of mains[i]; its treatment is treat_after[i-1]
-    trims = []
     corner_shift = 0.0
-    for i in range(n):
-        t = treat_after[i - 1]
-        P = np.array(pts[i])
-        A = np.array(pts[i - 1])  # previous corner
-        B = np.array(pts[(i + 1) % n])  # next corner
-        a = (A - P) / np.linalg.norm(A - P)
-        b = (B - P) / np.linalg.norm(B - P)
-        theta = math.acos(max(-1, min(1, float(a @ b))))
-        if t.kind != "sharp":
-            # distance between the drawn and the built corner curve
-            f = (1 / math.sin(theta / 2) - 1) if t.kind == "fillet" else math.cos(theta / 2)
-            corner_shift = max(corner_shift, abs(t.size - t.measured) * f)
-        if t.kind == "sharp":
-            trims.append((P, P, None))
-        elif t.kind == "chamfer":
-            trims.append((P + a * t.size, P + b * t.size, None))
-        else:
-            dist = t.size / math.tan(theta / 2)
-            bis = (a + b) / np.linalg.norm(a + b)
-            c = P + bis * t.size / math.sin(theta / 2)
-            mid = c + (P - c) / np.linalg.norm(P - c) * t.size
-            trims.append((P + a * dist, P + b * dist, (c, mid, t.size)))
-    for i in range(n):
-        T_in, T_out, arc = trims[i]
-        if arc is None:
-            if np.linalg.norm(T_out - T_in) > 1e-9:
-                segs_out.append(ProfileSegment(kind="line", start=_t(T_in), end=_t(T_out), face="cone", note="chamfer"))
-        else:
-            c, mid, rr = arc
-            segs_out.append(
-                ProfileSegment(
-                    kind="arc",
-                    start=_t(T_in),
-                    end=_t(T_out),
-                    mid=_t(mid),
-                    center=_t(c),
-                    radius=float(rr),
-                    face="torus",
-                    note="fillet",
+    trims: list = []
+    n = len(mains)
+    segs_out: list[ProfileSegment] = []
+    fz, fr = Stretch(zm, zs), Stretch(rm, rs, fixed=0.0)
+    try:
+        pts = [corner(mains[i - 1], mains[i]) for i in range(len(mains))]  # start corner of mains[i]
+        z0, r0, z1, r1 = poly.bounds
+        room = 2.0 + 2 * shift
+        for z, r in pts:
+            if not (z0 - z_off - room <= z <= z1 - z_off + room and r0 - room <= r <= r1 + room):
+                raise SectionError(
+                    f"The section outline could not be rebuilt: a corner fell at z={z:.1f}, r={r:.1f}, outside the drawn view."
                 )
-            )
-        nxt_in = trims[(i + 1) % n][0]
-        m = mains[i]
-        face = {"axial": "cylinder", "radial": "plane", "slanted": "cone"}[m.orient]
-        segs_out.append(ProfileSegment(kind="line", start=_t(T_out), end=_t(nxt_in), face=face))
-    # remove zero-length and close exactly
-    segs_out = [s for s in segs_out if math.dist(s.start, s.end) > 1e-9]
-    for k in range(len(segs_out)):
-        nxt = segs_out[(k + 1) % len(segs_out)]
-        segs_out[k] = segs_out[k].model_copy(update={"end": nxt.start})
+        # corner i sits at the start of mains[i]; its treatment is treat_after[i-1]
+        trims = []
+        for i in range(n):
+            t = treat_after[i - 1]
+            P = np.array(pts[i])
+            A = np.array(pts[i - 1])  # previous corner
+            B = np.array(pts[(i + 1) % n])  # next corner
+            a = (A - P) / np.linalg.norm(A - P)
+            b = (B - P) / np.linalg.norm(B - P)
+            theta = math.acos(max(-1, min(1, float(a @ b))))
+            if t.kind != "sharp":
+                # distance between the drawn and the built corner curve
+                f = (1 / math.sin(theta / 2) - 1) if t.kind == "fillet" else math.cos(theta / 2)
+                corner_shift = max(corner_shift, abs(t.size - t.measured) * f)
+            if t.kind == "sharp":
+                trims.append((P, P, None))
+            elif t.kind == "chamfer":
+                trims.append((P + a * t.size, P + b * t.size, None))
+            else:
+                dist = t.size / math.tan(theta / 2)
+                bis = (a + b) / np.linalg.norm(a + b)
+                c = P + bis * t.size / math.sin(theta / 2)
+                mid = c + (P - c) / np.linalg.norm(P - c) * t.size
+                trims.append((P + a * dist, P + b * dist, (c, mid, t.size)))
+        for i in range(n):
+            T_in, T_out, arc = trims[i]
+            if arc is None:
+                if np.linalg.norm(T_out - T_in) > 1e-9:
+                    segs_out.append(ProfileSegment(kind="line", start=_t(T_in), end=_t(T_out), face="cone", note="chamfer"))
+            else:
+                c, mid, rr = arc
+                segs_out.append(
+                    ProfileSegment(
+                        kind="arc",
+                        start=_t(T_in),
+                        end=_t(T_out),
+                        mid=_t(mid),
+                        center=_t(c),
+                        radius=float(rr),
+                        face="torus",
+                        note="fillet",
+                    )
+                )
+            nxt_in = trims[(i + 1) % n][0]
+            m = mains[i]
+            face = {"axial": "cylinder", "radial": "plane", "slanted": "cone"}[m.orient]
+            segs_out.append(ProfileSegment(kind="line", start=_t(T_out), end=_t(nxt_in), face=face))
+        # remove zero-length and close exactly
+        segs_out = [s for s in segs_out if math.dist(s.start, s.end) > 1e-9]
+        for k in range(len(segs_out)):
+            nxt = segs_out[(k + 1) % len(segs_out)]
+            segs_out[k] = segs_out[k].model_copy(update={"end": nxt.start})
+        off = misses(segs_out, poly, fz, fr) - corner_shift
+    except (SectionError, np.linalg.LinAlgError, ZeroDivisionError) as exc:
+        log.debug("The outline could not be rebuilt from its sides: %s", exc)
+        off = math.inf
+    limit = 0.15 if not page.scanned else 0.25
+    if not off <= limit:  # also when it is not a number
+        kept = outline_of(prims, fz, fr, {t.piece: t for t in treat_after if t.piece >= 0 and t.size > 0})
+        log.debug(
+            "Outline off by %.3f, as drawn %.3f (corners %.3f, sides %.3f)", off, misses(kept, poly, fz, fr), corner_shift, shift
+        )
+        if misses(kept, poly, fz, fr) - corner_shift < min(off, limit + 0.1):
+            segs_out, trims = kept, []
+            info.append("Some corners are neither fillets nor chamfers: the outline was kept as it is drawn.")
+        elif not segs_out:
+            raise SectionError("The section outline could not be rebuilt.")
+
+    def side(i):
+        """Both ends of a main side on the finished outline"""
+        if trims:
+            return np.array(trims[i][1]), np.array(trims[(i + 1) % n][0])
+        return tuple(np.array([fz(q[0]), fr(q[1])]) for q in (mains[i].p0, mains[i].p1))
+
+    def spot(i):
+        """Middle of the corner after side i"""
+        if trims:
+            t_in, t_out, arc = trims[(i + 1) % n]
+            return _t(arc[1]) if arc else _t((t_in + t_out) / 2)
+        piece = prims[treat_after[i].piece]
+        q = piece[1][len(piece[1]) // 2] if piece[0] == "arc" else (np.array(piece[1]) + np.array(piece[2])) / 2
+        return _t((fz(q[0]), fr(q[1])))
+
+    if not trims:  # a corner that did not get its printed size does not carry the callout
+        sizes = {round(q.radius, 6) for q in segs_out if q.note == "fillet"}
+        for k in [k for k in on_corner if dims[k].parsed.kind == DimKind.RADIUS and round(dims[k].parsed.build, 6) not in sizes]:
+            del on_corner[k]
+            used.pop(k)
+            drawn.pop(k, None)
+            notes.append(f"{dims[k].raw}: not used (the corner is kept as drawn).")
+        for k, hits in list(on_taper.items()):
+            p, q = side(hits[0][0])
+            if min(abs(abs(p[0] - q[0]) - dims[k].parsed.build), abs(abs(p[1] - q[1]) - dims[k].parsed.build)) > 0.01:
+                del on_taper[k]
+                used.pop(k)
+                drawn.pop(k, None)
+                notes.append(f"{dims[k].raw}: not used (the slope is kept as drawn).")
 
     # ---- where each dimension belongs on the finished profile (for the 3D view)
     annotations: list[Placed] = []
@@ -1755,15 +1837,14 @@ def _read_half(
         where = []
         for i, t in enumerate(treat_after):
             if any(t is g for g in group):
-                t_in, t_out, arc = trims[(i + 1) % n]
-                where.append(_t(arc[1]) if arc else _t((t_in + t_out) / 2))
+                where.append(spot(i))
         pd = dims[k].parsed
         kind = "radius" if pd.kind == DimKind.RADIUS else "chamfer"
         annotations.append(
             Placed(kind, dims[k].raw, value=float(group[0].size), points=where, angle_deg=pd.angle_deg or 45.0, index=k)
         )
     for k, hits in on_taper.items():
-        ends = [(trims[i][1], trims[(i + 1) % n][0]) for i, _ in hits]
+        ends = [side(i) for i, _ in hits]
         pd = dims[k].parsed
         if pd.kind == DimKind.CHAMFER:
             annotations.append(
@@ -1784,7 +1865,7 @@ def _read_half(
         for i, m in enumerate(mains):
             if m.orient != "slanted":
                 continue
-            p, q = trims[i][1], trims[(i + 1) % n][0]
+            p, q = side(i)
             a = math.degrees(math.atan2(abs(q[0] - p[0]), abs(q[1] - p[1])))
             if min(abs(ang - v) for v in (a, 90 - a, 2 * a, 180 - 2 * a)) < 0.1:
                 where.append(_t((p + q) / 2))
@@ -1814,6 +1895,7 @@ def _read_half(
         scale=scale,
         drawn_profile=poly,
         intended_shift=shift + corner_shift,
+        as_drawn=not trims,
         annotations=annotations,
     )
 

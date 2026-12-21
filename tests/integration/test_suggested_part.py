@@ -139,3 +139,50 @@ def test_the_form_shows_the_suggestion(qapp, tmp_path):
     assert dlg.ok.isEnabled()
     assert dlg.part() == got.part
     assert "measured" in dlg.holes.item(0, dlg.holes.fields).text()
+
+
+def test_a_sheet_that_cannot_be_read_still_gives_a_marked_model(tmp_path, monkeypatch):
+    from core import pipeline
+
+    def unreadable(*a, **k):
+        raise pipeline.NotReadable("no")
+
+    monkeypatch.setattr(pipeline, "read_section", unreadable)
+    res = pipeline.convert(make_offset_disc(tmp_path / "r.pdf"), tmp_path / "p.step")
+    assert res.suggested and res.solid.isValid() and res.step_path.exists()
+    assert res.verification["verdict"] == "NOT CHECKED"
+    assert "compare every size" in res.verification["reason"]
+    assert len(res.recipe.revolved.notes) > 1  # says where each size comes from
+
+
+def test_the_window_shows_the_measured_model_without_asking_for_sizes(qapp, tmp_path, monkeypatch):
+    """The way of the Convert button: open sizes first, then the conversion."""
+    pytest.importorskip("PySide6")
+    from PySide6.QtCore import QEventLoop, QTimer
+    from PySide6.QtWidgets import QFileDialog, QMessageBox
+
+    from app.main_window import MainWindow
+    from app.widgets.part_dialog import PartDialog
+    from core import pipeline
+
+    def unreadable(*a, **k):
+        raise pipeline.NotReadable("no")
+
+    boxes, forms = [], []
+    monkeypatch.setattr(pipeline, "read_section", unreadable)
+    monkeypatch.setattr(QMessageBox, "exec", lambda box: boxes.append((box.windowTitle(), [b.text() for b in box.buttons()])))
+    monkeypatch.setattr(PartDialog, "exec", lambda dlg: forms.append(dlg) or PartDialog.Rejected)
+    monkeypatch.setattr(QFileDialog, "getSaveFileName", lambda *a, **k: (str(tmp_path / "m.step"), ""))
+    win = MainWindow()
+    win.open_file(str(make_offset_disc(tmp_path / "r.pdf")), blocking=True)
+    win.convert_dialog()
+    loop, poll = QEventLoop(), QTimer()
+    poll.timeout.connect(lambda: loop.quit() if win._job is None and getattr(win, "last_conversion", None) else None)
+    poll.start(10)
+    QTimer.singleShot(30000, loop.quit)
+    loop.exec()
+    poll.stop()
+    assert win.last_conversion.suggested and (tmp_path / "m.step").exists()
+    assert not forms and boxes[0][0] == "Model made from measured sizes"
+    assert any("Correct the sizes" in b for b in boxes[0][1])
+    win.close()
