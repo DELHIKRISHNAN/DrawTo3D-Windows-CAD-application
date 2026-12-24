@@ -57,9 +57,10 @@ class ConversionResult:
             "timings_s": {k: round(v, 3) for k, v in self.timings.items()},
             "checks": self.checks,
             "dimensions": self.dimension_use,
-            "notes_for_review": part.notes if part else [],
-            "derivation": part.info if part else [],
+            "notes_for_review": self.recipe.notes,
+            "derivation": self.recipe.info,
             "profile": [s.model_dump() for s in part.segments] if part else [],
+            "layers": self.recipe.body.get("layers", []),
             "comparison": self.comparison,
             "verification": public(self.verification),
         }
@@ -157,9 +158,14 @@ def read_section(doc, values: dict[str, float] | None = None):
                 "The section on this sheet could not be read reliably. The app built the part from its views and the "
                 "sizes printed beside them instead."
             )
+        from core.analysis.plain_ring import tidy_ring
+
+        tidy_ring(sec, doc.pages[0])
         from core.analysis.extra_holes import add_holes
+        from core.analysis.flats import add_flats
 
         kept = add_holes(sec, seen, doc.pages[0])
+        add_flats(sec, doc.pages[0])
         sec.not_built = _not_built(sec, seen, kept)
         if sec.not_built:
             sec.part.notes.insert(0, sec.not_built)
@@ -175,6 +181,15 @@ def read_section(doc, values: dict[str, float] | None = None):
         if pasted:
             raise NotReadable(f"The app could not read this drawing by itself. {pasted}") from exc
         raise NotReadable(f"The app could not read this drawing by itself. {exc}") from exc
+
+
+def _no_section(page) -> bool:
+    """A picture, or a sheet without a hatched or named section: the plain views may say what the part is"""
+    from core.analysis.section_profile import LABEL_RE, _hatched_views, label_rows, normalise
+
+    if page.scanned:
+        return True
+    return not _hatched_views(page) and not any(LABEL_RE.match(normalise(t.text)) for t in label_rows(page))
 
 
 def _spans_the_sheet(sec, page) -> bool:
@@ -222,6 +237,7 @@ def _item_rows(page) -> int:
     return sum(t.text.strip().isdigit() and abs(t.cx - head.cx) < 8 and 0 < t.cy - head.cy < 60 for t in page.texts)
 
 
+BUILT_FROM_VIEWS = "The section of this sheet could not be read, so the app built the part from its views and callouts."
 MEASURED_ONLY = (
     "The app could not read this sheet, so it measured the part on its views. "
     "No size was confirmed: compare every size with the sheet before you use the model."
@@ -256,6 +272,18 @@ def _from_the_views(doc, step_path, look, progress, cancelled) -> ConversionResu
     from core.manual import NOT_COMPARED
 
     res.verification["reason"] = res.verification["reason"].replace(NOT_COMPARED, MEASURED_ONLY)
+    if not part.cuts:
+        try:
+            from core.validate.plain_check import verify_ring
+
+            ball = got.part.grooves.ball if got.part.grooves else 0.0
+            checked = verify_ring(res.solid, part.segments, doc.pages[0], ball)
+        except Exception:  # noqa: BLE001 - the model stays, marked as not checked
+            log.debug("The check stopped", exc_info=True)
+            checked = None
+        if checked:
+            res.verification = checked
+            part.notes = [BUILT_FROM_VIEWS, *rows]
     return res
 
 
@@ -282,11 +310,21 @@ def convert(
     tb = doc.title_block
     page = doc.pages[0]
 
+    from core.flat import convert_plate, plate_of
+
     t1 = time.perf_counter()
     dim_use: list[dict] = []
     try:
+        if _no_section(page) and plate_of(doc) is not None:  # three views that agree with one solid say more than a loose reading
+            raise NotReadable("The sheet shows a plate or block in three views, without a section view.")
         sec = read_section(doc, values)
     except NotReadable as exc:
+        plate = plate_of(doc)
+        if plate is not None:
+            res = convert_plate(doc, plate, step_path, look, progress)
+            log.info("%s", exc)
+            res.timings = {**t, "total": time.perf_counter() - t0}
+            return res
         res = _from_the_views(doc, step_path, look, progress, cancelled)
         if res is None:
             raise
@@ -462,9 +500,9 @@ def main(argv: list[str] | None = None) -> int:
             f"Compare: volume diff {c['volume_diff_pct']:.2e}%  max dev {c['max_deviation_mm']:.2e} mm  "
             f"-> {'PASS' if c['pass'] else 'FAIL'}"
         )
-    for n in res.recipe.revolved.info:
+    for n in res.recipe.info:
         print(f"  info:   {n}")
-    for n in res.recipe.revolved.notes:
+    for n in res.recipe.notes:
         print(f"  review: {n}")
     print(f"Time:   {res.timings['total']:.1f} s")
     return 0

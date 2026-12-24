@@ -220,3 +220,7 @@ def _details(part: PartInput, texts: list[str]) -> None:
         part.lead = part.lead or (c, 45.0)
     elif part.grooves and re.search(r"4[X?]\s?R0", every) and re.search(r"R0[. ]5", every):
         part.edges = {"left": ("round", 0.5), "right": ("round", 0.5)}
+    elif rim := re.search(r"\b2\s?[X?]\s?R\s?(0[. ]\d{1,2})\b", every):
+        r = float(rim.group(1).replace(" ", "."))
+        if not part.grooves and 0 < r < 0.2 * length:
+            part.edges = {"left": ("round", r), "right": ("round", r)}

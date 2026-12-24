@@ -85,7 +85,9 @@ class SectionResult:
     printed: list = field(default_factory=list)  # numbers on the sheet (a section measured without reading its Ø)
     as_drawn: bool = False  # some corners are neither fillets nor chamfers and were kept as drawn
     turned: RevolvedPart | None = None  # the outline as drawn, when a hole in it was closed and cut instead
+    flat_sizes: list = field(default_factory=list)  # printed sizes the milled flats were built with
     not_built: str = ""  # holes seen in the views that a turned model does not have
+    ball: float = 0.0  # Ø of the gauge ball the grooves were built with
     doubt: str = ""  # why this may be the wrong view or scale, when few of the printed sizes fit it
 
 
@@ -192,6 +194,8 @@ def _materials(page: Page) -> list:
     if _MATERIALS is None or _MATERIALS[0] is not page.segments:
         found = material_polygons(page)
         if page.scanned:
+            clean = _picture_section(page)
+            found = [*clean, *(p for p in found if not any(p.intersection(q).area > 0.5 * p.area for q in clean))]
             found += [
                 p for p in scanned_materials(page) if not any(p.symmetric_difference(q).area < 0.02 * p.area for q in found)
             ]
@@ -222,8 +226,14 @@ def drawing_dimensions(page: Page, exclude_boxes=None) -> list[DimCandidate]:
     reach = max(40.0, 0.075 * page.width_mm, min(75.0, 0.12 * page.width_mm))
     far = max(reach, 0.2 * page.width_mm)  # dimensions listed in columns, joined to the view by leaders
     keep = []
+    ratios = [r for r in label_rows(page) if re.match(r"SCALE\b", r.text.strip().upper())]
     for d in dims:
         p = d.parsed
+        if any(
+            r.bbox[0] <= (d.bbox[0] + d.bbox[2]) / 2 <= r.bbox[2] and r.bbox[1] <= (d.bbox[1] + d.bbox[3]) / 2 <= r.bbox[3]
+            for r in ratios
+        ):
+            continue  # "SCALE 3.000" under a view
         plain = p.kind == DimKind.LINEAR and p.upper is None and p.multiplier == 1 and not p.limit_kind
         zone = re.fullmatch(r"C\d+", d.raw.strip())  # a sheet zone in the revision table reads like a chamfer
         if (plain or zone) and _in_table(page, d.bbox):
@@ -254,6 +264,15 @@ def _in_table(page: Page, bb) -> bool:
         above |= -0.3 * h < bb[1] - ya < h
         below |= -0.3 * h < ya - bb[3] < h
     return above and below
+
+
+def _picture_section(page: Page) -> list:
+    """Both halves of the section, read from the picture itself (empty when it shows no bold outline with hatching)"""
+    from core.analysis.picture_section import picture_materials
+
+    if page._section is None:
+        page._section = picture_materials(page)
+    return page._section
 
 
 def _box_gap(a, b) -> float:
@@ -340,6 +359,13 @@ def find_section_view(page: Page, sheet_scale: float = 1.0):
                     best = (gap, lab, segs, bb)
         if best is not None:
             _, lab, segs, bb = best
+            clean = _picture_section(page) if page.scanned else []
+            if clean:  # the areas keep the short edges that tracing loses
+                from core.analysis.hatch_section import as_segments
+
+                around = unary_union(clean).bounds
+                if max(abs(a - b) for a, b in zip(around, bb, strict=True)) < 3:
+                    segs, bb = as_segments(clean, 0.0), around
             scale = sheet_scale
             for t in rows:
                 m = SCALE_RE.search(t.text)
@@ -925,6 +951,7 @@ def _read_eccentric(page: Page, sheet_scale: float, exclude_boxes, material, val
     part = body.part
     part.bore, part.bore_offset = bore.part, pd.build
     part.info.append(f"The bore lies {pd.build:g} mm beside the axis of the body (drawn {off:.3f}).")
+    _bevel_bore(body, bore)
     body.used |= {i: f"bore: {u}" for i, u in bore.used.items() if i not in body.used}
     body.used[k] = f"{dims[k].raw} → distance of the bore axis {pd.build:g} (measured {off:.3f})"
     body.drawn = {**bore.drawn, **body.drawn, k: off}
@@ -935,6 +962,40 @@ def _read_eccentric(page: Page, sheet_scale: float, exclude_boxes, material, val
     part.notes = keep
     body.bore, body.offset_dim = bore, k
     return body
+
+
+def _bevel_bore(body: SectionResult, bore: SectionResult) -> None:
+    """A chamfer callout that fits no edge of the body belongs to the mouth of the bore, also when drawn smaller"""
+    segs = bore.part.segments
+    slopes = [i for i, s in enumerate(segs) if s.kind == "line" and s.face == "cone"]
+    size = {i: abs(segs[i].end[1] - segs[i].start[1]) for i in slopes}
+    if not slopes or any(abs(abs(segs[i].end[0] - segs[i].start[0]) - size[i]) > 0.03 for i in slopes):
+        return
+    left = [
+        k
+        for k, d in enumerate(body.dims)
+        if d.parsed.kind == DimKind.CHAMFER
+        and k not in body.used
+        and k not in bore.used
+        and abs((d.parsed.angle_deg or 45) - 45) < 1
+    ]
+    left = [k for k in left if all(0.6 < body.dims[k].parsed.value / v < 1.7 for v in size.values())]
+    if len(left) != 1:
+        return
+    v = body.dims[left[0]].parsed.build
+    for i in slopes:
+        a, b = segs[i].start, segs[i].end
+        narrow, wide = (a, b) if a[1] < b[1] else (b, a)
+        inward = math.copysign(1.0, narrow[0] - wide[0])
+        moved = {wide: (wide[0], narrow[1] + v), narrow: (wide[0] + inward * v, narrow[1])}
+        for s in segs:
+            s.start, s.end = moved.get(s.start, s.start), moved.get(s.end, s.end)
+    drawn = max(size.values())
+    bore.used[left[0]] = f"{body.dims[left[0]].raw} → {len(slopes)} chamfer(s) {v:g}×45° at the bore"
+    bore.drawn[left[0]] = drawn
+    bore.intended_shift += abs(v - drawn)
+    if abs(v - drawn) > 0.06:
+        bore.part.notes.append(f"{body.dims[left[0]].raw}: drawn {drawn:.2f} at the bore; the printed size was built.")
 
 
 def _from_one_half(page: Page, boxes) -> list:
@@ -1395,14 +1456,17 @@ def _read_half(
     zm = np.array([np.mean(v[1]) for v in zt])
     rm = np.array([np.mean(v[1]) for v in rt])
 
+    # A small view on a scan cannot be measured more finely than its pixels
+    grain = min(page._grey[1] / scale, 0.15) if page.scanned and page._grey is not None else 0.0
+    even = max(0.05, grain)
     # symmetry about a mid plane
     z_mid = (zm.min() + zm.max()) / 2
     sym_pairs = []
     for i in range(len(zm)):
         j = int(np.argmin(np.abs(zm - (2 * z_mid - zm[i]))))
-        if abs(zm[j] - (2 * z_mid - zm[i])) < 0.05 and i < j:
+        if abs(zm[j] - (2 * z_mid - zm[i])) < even and i < j:
             sym_pairs.append((i, j))
-    symmetric = all(any(i in p for p in sym_pairs) or abs(zm[i] - z_mid) < 0.05 for i in range(len(zm)))
+    symmetric = all(any(i in p for p in sym_pairs) or abs(zm[i] - z_mid) < even for i in range(len(zm)))
 
     # ---- bind dimensions
     # How accurately is the view drawn? Use the stacked-limit / Ø dimensions (high confidence)
@@ -1427,7 +1491,7 @@ def _read_half(
         tol_bind = loose
         notes.append("Could not estimate how accurately the view is drawn; dimensions bound with a loose tolerance.")
     else:
-        tol_bind = lambda v: max(0.06, 4 * accuracy, 0.002 * v) if accuracy < 0.05 else loose(v)  # noqa: E731
+        tol_bind = lambda v: max(0.06, grain, 4 * accuracy, 0.002 * v) if accuracy < 0.05 else loose(v)  # noqa: E731
         info.append(f"View drawn to within ~{accuracy:.3f} mm of its dimensions (median of {len(errs)}).")
 
     def drawn_inside(pd, size) -> bool:
@@ -1515,6 +1579,22 @@ def _read_half(
         eqs_z.append(({j: 1.0, i: -1.0}, pd.build, HARD))
         drawn[k] = float(meas)
         used[k] = f"{d.raw} → axial distance {pd.build:g} (measured {meas:.3f})"
+    # A Ø is often printed as a plain number beside the section: no length of the part, but the size of a cylinder
+    for k, d in enumerate(dims):
+        pd = d.parsed
+        if k in used or pd.kind != DimKind.LINEAR or pd.is_reference or not pd.value or pd.value < 8 or is_bore:
+            continue
+        r = pd.value / 2
+        free = [j for j in range(len(rm)) if j not in r_taken]
+        j = min(free, key=lambda j: abs(rm[j] - r), default=-1)
+        if j < 0 or abs(rm[j] - r) > min(tol_bind(r), 0.06 + 0.003 * r) or not (d.confidence >= 0.8 or "." in d.raw):
+            continue
+        pd.kind = DimKind.DIAMETER
+        eqs_r.append(({j: 1.0}, pd.build / 2, HARD))
+        drawn[k] = 2 * float(rm[j])
+        r_taken.add(j)
+        on_level[k] = (j, False)
+        used[k] = f"Ø{pd.build:g} → cylinder r={pd.build / 2:g} (measured {rm[j]:.3f})"
     for i, j in sym_pairs:
         eqs_z.append(({i: 1.0, j: 1.0}, 0.0, HARD))  # mid plane at z = 0
     if not sym_pairs:
@@ -1601,7 +1681,12 @@ def _read_half(
             groups = scan_groups(kind, items, groups)
         cands = [k for k, d in enumerate(dims) if d.parsed.kind == kind and k not in used and d.parsed.value]
         taken: set[int] = set()
-        for k in sorted(cands, key=lambda k: -dims[k].confidence):
+
+        def nearest(k):  # the callout that fits a corner exactly comes before one that only might
+            miss = min((abs(np.mean([t.measured for t in g]) - dims[k].parsed.value) for g in groups), default=9.0)
+            return (0.0 if page.scanned else round(float(miss), 2), -dims[k].confidence)
+
+        for k in sorted(cands, key=nearest):
             pd = dims[k].parsed
             best = None
             for gi, g in enumerate(groups):
@@ -1631,6 +1716,9 @@ def _read_half(
                 notes.append(f"{d.raw}: callout count {pd.multiplier} vs {len(g)} {what}s of that size in the profile.")
             if pd.limit_kind and pd.chosen is None:
                 notes.append(f"{d.raw}: built at {pd.value:g} (the stated {pd.limit_kind} value). Please confirm.")
+            if kind == DimKind.CHAMFER and pd.angle_deg and abs(pd.angle_deg - 45) > 1 and not page.scanned:
+                used[k] = f"{d.raw} → {len(g)} {what}(s) {pd.build:g}×45° as drawn"
+                notes.append(f"{d.raw}: the edge is drawn at 45°, not at {pd.angle_deg:g}°. It was built as drawn. Please check.")
             if page.scanned and kind == DimKind.CHAMFER and any(t.kind == "fillet" for t in g):
                 for t in g:
                     t.kind = "chamfer"
@@ -1649,12 +1737,24 @@ def _read_half(
         for t in tiny:
             if t.kind == "fillet":
                 t.measured *= 1.4
+    if page.scanned:  # a small round looks like a cut on a scan: "4X R" on three rounds and one cut of its size
+        for k, g in on_corner.items():
+            pd = dims[k].parsed
+            open_ = [t for t in treat_after if t.kind == "chamfer" and t.size == 0]
+            alike = [t for t in open_ if 0.75 < t.measured / (0.586 * pd.value) < 1.3]
+            if pd.kind == DimKind.RADIUS and alike and len(g) + len(alike) == pd.multiplier:
+                for t in alike:
+                    t.kind, t.size, t.measured = "fillet", pd.build, t.measured / 0.586
+                g += alike
+                used[k] = f"{dims[k].raw} → {len(g)} fillet(s) {pd.build:g} (drawn {drawn[k]:.2f})"
+    corner_notes: list[tuple[str, list[Corner]]] = []
     unsized = [t for t in treat_after if t.kind != "sharp" and t.size == 0]
     for g in groups_by_size(unsized):
         for t in g:
             t.size = round(t.measured, 2)
         sizes = sorted({t.size for t in g})
         size_txt = f"{sizes[0]:g}" if len(sizes) == 1 else f"{sizes[0]:g}–{sizes[-1]:g}"
+        corner_notes.append((f"{len(g)} {g[0].kind}(s) of {size_txt} mm", g))
         notes.append(f"{len(g)} {g[0].kind}(s) of {size_txt} mm have no matching callout; size measured from the drawing.")
 
     # Lengths of tapers (a slanted side between a cylinder and a face): "1.25/0.75", "1.5 X 30°".
@@ -1917,6 +2017,32 @@ def _read_half(
             sign = {"diameter": "Ø", "radius": "R"}.get(a.kind, "")
             a.text = f"{sign}{pd.build:.10g} ({a.text.strip('()')})"
 
+    ball = groove_shift = 0.0
+    if page.scanned and not is_bore:
+        from core.analysis.callout_grooves import exact_grooves
+
+        exact = exact_grooves(segs_out, [t.text for t in label_rows(page)], poly)
+        if exact:
+            was, now = (
+                Polygon([q for s in o for q in ((s.start, s.mid) if s.mid else (s.start,))]) for o in (segs_out, exact[0])
+            )
+            groove_shift = was.exterior.hausdorff_distance(now.exterior)
+        if exact and now.is_valid and groove_shift < 0.3:
+            segs_out, ball = exact[0], exact[1].ball
+            low, high = exact[1].span
+            for text, group in corner_notes:
+                at = [np.mean(np.array(prims[t.piece][1]).reshape(-1, 2)[:, 0]) - z_off for t in group if t.piece >= 0]
+                if at and all(low < z < high for z in at):
+                    notes[:] = [n for n in notes if not n.startswith(text)]
+            notes[:] = [n for n in notes if not (n.startswith("Ø") and f"{exact[1].over:g}" in n and ": not used" in n)]
+            built = {round(abs(q[1]), 2) for g in segs_out for q in (g.start, g.end)}
+            for j in range(len(rs)):  # tips and bottoms as drawn are gone
+                if round(rs[j], 2) not in built:
+                    notes[:] = [n for n in notes if not n.startswith(f"Cylinder Ø{2 * rs[j]:.3f} ")]
+            info.append(f"The grooves are built from their callouts, not from the picture: {exact[1].text()}.")
+        else:
+            groove_shift = 0.0
+
     part = RevolvedPart(
         segments=segs_out,
         scale=ScaleReference(kind="drawing_scale", value_mm=scale, drawing_units_per_mm=scale),
@@ -1934,7 +2060,8 @@ def _read_half(
         view_bbox=bb,
         scale=scale,
         drawn_profile=poly,
-        intended_shift=shift + corner_shift,
+        intended_shift=shift + corner_shift + groove_shift,
+        ball=ball,
         as_drawn=not trims,
         annotations=annotations,
     )

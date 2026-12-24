@@ -83,6 +83,8 @@ class Page(BaseModel):
     scanned: bool = False  # lines and text were recovered from a picture
     _grey: Any = PrivateAttr(default=None)  # (picture, mm of a pixel) of a scan, for a last look at its numbers
     _extra: Any = PrivateAttr(default=None)  # what that look found
+    _plate: Any = PrivateAttr(default=None)  # [the plate read from the three views], once it was looked for
+    _section: list | None = PrivateAttr(None)  # both halves of the section, read from the picture
     _views: Any = PrivateAttr(default=None)  # [the part read from the views], once it was looked for
 
 

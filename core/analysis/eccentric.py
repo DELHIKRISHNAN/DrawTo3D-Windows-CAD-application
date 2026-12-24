@@ -55,11 +55,28 @@ def find_eccentric(polys: list, least: float = 0.3) -> list[Eccentric]:
                 if body.geom_type != "Polygon" or bore.geom_type != "Polygon":
                     continue
                 body = Polygon(body.exterior)
+                body = _without_step(body, horiz)
                 O, I = ((g.bounds[r0] + g.bounds[r1]) / 2 for g in (body, bore))  # noqa: E741
                 like = min(_likeness(body, horiz, O), _likeness(bore, horiz, I))
                 if abs(O - I) >= least and like > 0.97:
                     out.append((like * body.area, Eccentric(horiz, body, bore, O, I)))
     return [e for _, e in sorted(out, key=lambda t: -t[0])]
+
+
+def _without_step(body: Polygon, horizontal: bool) -> Polygon:
+    """The turned shape under a flat milled on one side: one rectangle is missing at one end"""
+    x0, y0, x1, y1 = body.bounds
+    other = stretch(body, 1, -1, origin=(0, (y0 + y1) / 2)) if horizontal else stretch(body, -1, 1, origin=((x0 + x1) / 2, 0))
+    gone = other.difference(body.buffer(0.02))
+    parts = sorted(getattr(gone, "geoms", [gone]), key=lambda g: -g.area)
+    if gone.is_empty or not 0.01 < gone.area / body.area < 0.2 or parts[0].area < 0.95 * gone.area:
+        return body
+    b, whole = parts[0].bounds, (x0, y0, x1, y1)
+    lo, hi = (0, 2) if horizontal else (1, 3)
+    if min(abs(b[lo] - whole[lo]), abs(b[hi] - whole[hi])) > 0.1 or b[hi] - b[lo] > 0.4 * (whole[hi] - whole[lo]):
+        return body
+    full = unary_union([body, other]).buffer(0.01, join_style=2).buffer(-0.01, join_style=2)
+    return Polygon(full.exterior) if full.geom_type == "Polygon" else body
 
 
 def halves(poly, horizontal: bool, at: float) -> list:

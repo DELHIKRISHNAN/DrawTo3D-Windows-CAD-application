@@ -57,9 +57,10 @@ def convert_one(src: str, step: str, answer: str) -> int:
     try:
         res = convert(src)
         verdict = res.verification["verdict"]
-        out["status"] = VIEWS if res.suggested else {"PASS": PASSED, "PASS WITH CHECKS": LOOK}.get(verdict, WRONG)
-        if res.suggested:
-            notes = res.recipe.revolved.notes[1:]  # the first one says what the result column says
+        loose = res.suggested and verdict == "NOT CHECKED"
+        out["status"] = VIEWS if loose else {"PASS": PASSED, "PASS WITH CHECKS": LOOK}.get(verdict, WRONG)
+        if loose:
+            notes = res.recipe.notes[1:]  # the first one says what the result column says
         else:  # what agrees comes last
             notes = sorted(reasons(res.verification), key=lambda t: t.startswith(("Outline:", "Dimensions:")))
         out["why"] = " ".join(notes[:6])

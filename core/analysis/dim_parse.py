@@ -36,6 +36,8 @@ def normalise(text: str) -> str:
     t = re.sub(r"\s+", " ", t)
     t = re.sub(r"^(Ø?\d+\.\d+) (0\.\d{1,2})$", r"\1 ±\2", t)  # the ± is drawn, not written
     t = re.sub(r"^([^()]*\d[^()]*?)\s*\((\d+)\s*X\)$", r"\2X \1", t)  # "R0.5 (4X)" -> "4X R0.5"
+    # "2X58.40", "3X3.56±0.05": a count without its space (with a ° it may be a chamfer: left alone)
+    t = re.sub(r"^(\d{1,2})X(?=\d+\.\d+(?!\s*°)[^X°]*$)", r"\1X ", t)
     return t
 
 
@@ -308,12 +310,14 @@ def _has_vector_pm(page: Page, left: TextSpan, right: TextSpan) -> bool:
 
 
 def _has_vector_degree(page: Page, bb, size: float) -> bool:
-    """° drawn as a small circle at the top right of the number."""
+    """° drawn as a small circle at the top right of the number (the 0 of a stacked tolerance is narrow)."""
     for s, xs, ys in _segs_in(page, bb[2] - 0.1 * size, bb[1] - 0.4 * size, bb[2] + 0.9 * size, bb[1] + 0.6 * size):
         w, h = max(xs) - min(xs), max(ys) - min(ys)
         closed = (
             len(s.points) > 4 and abs(s.points[0][0] - s.points[-1][0]) < 0.05 and abs(s.points[0][1] - s.points[-1][1]) < 0.05
         )
+        if min(w, h) < 0.6 * max(w, h):
+            continue
         if (closed or s.kind.value in ("circle", "bezier")) and 0.12 * size < w < 0.6 * size and 0.12 * size < h < 0.6 * size:
             return True
     return False

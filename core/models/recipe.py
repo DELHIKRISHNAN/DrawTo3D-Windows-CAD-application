@@ -50,15 +50,19 @@ class ScaleReference(BaseModel):
 
 
 class Cut(BaseModel):
-    """A straight hole or pocket along the axis, beside it or on it; a "boss" adds a round step before that end."""
+    """A straight hole or pocket along the axis, beside it or on it; a "boss" adds a round step before that end.
+    A "flat" is milled on the outside at that end: ``size`` is its distance from the axis, (x, y) points outward."""
 
-    shape: Literal["round", "hexagon", "boss"] = "round"
+    shape: Literal["round", "hexagon", "boss", "flat"] = "round"
     size: float  # Ø, or width across flats
     x: float = 0.0
     y: float = 0.0
     end: Literal["left", "right"] = "left"  # the end it is measured from
     start: float = 0.0  # distance from that end
     depth: float = 0.0  # 0 = through; the length of a boss
+    bevel: float = 0.0  # flat: 45° at its edge on the end face
+    relief: float = 0.0  # flat: width of the groove along its foot
+    relief_depth: float = 0.0  # flat: how deep that groove goes, from the end
 
 
 class RevolvedPart(BaseModel):
@@ -85,6 +89,15 @@ class PartRecipe(BaseModel):
     revolved: RevolvedPart | None = None
     material: str | None = None
     body: dict = Field(default_factory=dict)  # other families, typed in M5
+
+    @property
+    def notes(self) -> list[str]:
+        """What the user must look at"""
+        return self.revolved.notes if self.revolved else self.body.get("notes", [])
+
+    @property
+    def info(self) -> list[str]:
+        return self.revolved.info if self.revolved else self.body.get("info", [])
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(self.model_dump_json(indent=2), encoding="utf-8")

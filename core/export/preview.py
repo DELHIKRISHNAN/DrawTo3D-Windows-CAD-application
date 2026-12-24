@@ -48,7 +48,9 @@ def _mesh(shape: cq.Shape, axis_dir, tol=0.005, angular=0.08):
         v, t = face.tessellate(tol, angular)
         if not t:
             continue
-        is_cut = face.geomType() == "PLANE" and abs(float(np.array(face.normalAt().toTuple()) @ axis_dir)) < 1e-6
+        n = np.array(face.normalAt().toTuple()) if face.geomType() == "PLANE" else None
+        # a plane through the axis, which stands at the origin here; one beside it is a side of the part
+        is_cut = n is not None and abs(float(n @ axis_dir)) < 1e-6 and abs(float(n @ face.Center().toTuple())) < 1e-6
         pts.extend(p.toTuple() for p in v)
         tris.extend((3, a + off, b + off, c + off) for a, b, c in t)
         cut.extend([is_cut] * len(t))

@@ -30,6 +30,9 @@ DENSITY_G_CM3 = {
 }
 
 
+PLATE = "plate"  # label of a solid that was built up in layers, not turned
+
+
 def extents(shape: cq.Shape) -> tuple[float, float, float, float, float, float]:
     """Exact (xmin, ymin, zmin, xmax, ymax, zmax).  ``Shape.BoundingBox`` includes the display mesh and
     its tolerance once the shape has been drawn, which is off in the second decimal."""
@@ -50,10 +53,13 @@ class FaceMeasure:
     r_min: float | None = None
     r_max: float | None = None
     area: float = 0.0
+    upright: bool = False  # a plane along the axis: a side of the part
 
 
 def find_axis(shape: cq.Shape) -> tuple[np.ndarray, np.ndarray]:
-    """Common axis (point, unit direction) of the rotational faces."""
+    """Common axis (point, unit direction) of the rotational faces; z for a plate."""
+    if getattr(shape, "label", "") == PLATE:
+        return np.zeros(3), np.array([0.0, 0.0, 1.0])
     dirs, locs, w = [], [], []
     for f in shape.Faces():
         a = BRepAdaptor_Surface(f.wrapped)
@@ -104,6 +110,8 @@ def measure_faces(shape: cq.Shape) -> list[FaceMeasure]:
             m.kind, m.radius = "cylinder", a.Cylinder().Radius()
         elif t == GeomAbs_Plane:
             loc = a.Plane().Location()
+            n = a.Plane().Axis().Direction()
+            m.upright = abs(float(np.array([n.X(), n.Y(), n.Z()]) @ d)) < 1e-6
             m.kind, m.z = "plane", float((np.array([loc.X(), loc.Y(), loc.Z()]) - p0) @ d)
         elif t == GeomAbs_Cone:
             c = a.Cone()

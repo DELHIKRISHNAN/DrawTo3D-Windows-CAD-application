@@ -49,6 +49,8 @@ def reasons(v: dict) -> list[str]:
     out = []
     if v["solid"]["status"] == "FAIL":
         out.append(f"The model is not one valid solid ({v['solid']['solids']} solids).")
+    if "views" in v:
+        return out + _view_reasons(v)
     p = v["profile"]
     if p["status"] == "UNVERIFIED":
         out.append("Outline: not compared.")
@@ -75,6 +77,8 @@ def reasons(v: dict) -> list[str]:
     out.append(text + ".")
     if v.get("holes"):
         out.append(f"{v['holes']}: compare them with the sheet.")
+    if v.get("too_short"):
+        out.append(f"The model is shorter than lengths printed on the sheet: {', '.join(v['too_short'])}.")
     if v.get("not_built"):
         out.append(v["not_built"])
     m = v["mass"]
@@ -88,6 +92,33 @@ def reasons(v: dict) -> list[str]:
         out.append(
             f"Weight: model {m['model_kg']:.3f} kg{if_steel}, drawing {m['drawing_kg']:g} kg ({m['diff_pct']:+.1f}%){tail}."
         )
+    return out
+
+
+def _view_reasons(v: dict) -> list[str]:
+    """A model built from its views: what the comparison of its edges and its sizes with the sheet gave"""
+    seen = v["views"]
+    drawn = min(q["edges_drawn"] for q in seen)
+    off = max((q["largest_offset_mm"] or 0.0 for q in seen), default=0.0)
+    names = [q["view"] for q in seen]
+    names = ", ".join(names[:-1]) + (" and " if len(names) > 1 else "") + names[-1]
+    out = [
+        f"Views: the finished model was laid over the {names}. {100 * drawn:.1f}% of its visible edges are drawn there, "
+        f"{sum(q['edges_measured'] for q in seen)} of {sum(q['edges_measured'] + q['edges_not_measured'] for q in seen)} "
+        f"edges could be measured, the largest difference is {off:.2f} mm."
+    ]
+    out += v["view_notes"]
+    n, rows = v["dimension_summary"], v["dimensions"]
+    out.append(f"Numbers: {n['PASS']} of {len(rows)} sizes read on the sheet are in the model.")
+    if v.get("read_once"):
+        out.append(f"Read as a size once, but not a second time, and in no part of the model: {', '.join(v['read_once'])}.")
+    left = [r["text"] for r in rows if r["status"] != "PASS"]
+    if left:
+        out.append(f"Printed, but no size of the model: {', '.join(left)}. Look at what they belong to.")
+    if v.get("unprinted"):
+        out.append(f"Taken from the drawn lines, because no number was read for them: {', '.join(v['unprinted'])} mm.")
+    if v.get("weight"):
+        out.append(v["weight"].strip())
     return out
 
 
@@ -230,6 +261,11 @@ def _face_ends(solid) -> list[float]:
     return sorted({round(v, 5) for f in measure_faces(solid) for v in (f.z_min, f.z_max, f.z) if v is not None})
 
 
+def _measurable(d) -> bool:
+    kinds = (DimKind.DIAMETER, DimKind.LINEAR, DimKind.RADIUS, DimKind.CHAMFER, DimKind.ANGLE)
+    return d.parsed.value is not None and d.parsed.kind in kinds
+
+
 def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=None) -> list[dict]:
     feats = _model_features(solid)
     placed = {a.index: a for a in getattr(section, "annotations", []) if a.index >= 0}
@@ -237,11 +273,14 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=
     z_centre = (min(ends) + max(ends)) / 2 if ends else 0.0
     faces_z = _face_ends(solid)
     balls = [d.parsed.value for d in dims if re.search(r"G[AU]+GE\s+BALL", d.raw, re.I) and d.parsed.value]
+    built = getattr(section, "ball", 0.0)  # the grooves were built from their callouts
+    if built:
+        balls = [built]
     over = over_balls(section.part.segments, balls[0]) if section and balls else None
     rows = []
     for k, d in enumerate(dims):
         pd = d.parsed
-        if pd.value is None or pd.kind not in feats:
+        if not _measurable(d):
             continue
         vals = np.array(feats[pd.kind])
         if pd.lower is not None and pd.upper is not None:
@@ -257,7 +296,13 @@ def check_dimensions(dims, used: dict, solid, general_tol: float = 0.1, section=
         linked = row["drove"] not in ("", "not used")
         a = placed.get(k)
         goal, tol = pd.build, ANGLE_TOL if pd.kind == DimKind.ANGLE else VALUE_TOL
-        if not linked and over is not None and pd.kind == DimKind.DIAMETER and pd.upper is not None and lo <= over <= hi:
+        if (
+            not linked
+            and over is not None
+            and pd.kind == DimKind.DIAMETER
+            and (pd.upper is not None or built)
+            and lo <= over <= hi
+        ):
             row.update(drove=f"check: Ø over gauge balls {balls[0]:g}", measured=round(over, 4))
             row["status"] = "PASS" if abs(over - goal) <= 0.01 else "CHECK"  # rests on undimensioned groove geometry
         elif not linked:
@@ -308,7 +353,7 @@ def _check_sleeve(sec, solid) -> tuple[dict, list[dict]]:
 
     from core.builders.revolved import build_revolved
 
-    body = build_revolved(sec.part.model_copy(update={"bore": None}))
+    body = build_revolved(sec.part.model_copy(update={"bore": None, "cuts": []}))
     bore = build_revolved(sec.part.bore)
     profiles = [profile_deviation(s.drawn_profile, b, s.intended_shift) for s, b in ((sec, body), (sec.bore, bore))]
     worst = max(profiles, key=lambda p: (("PASS", "CHECK", "UNVERIFIED", "FAIL").index(p["status"]), p.get("max_mm") or 0))
@@ -341,6 +386,21 @@ def _check_sleeve(sec, solid) -> tuple[dict, list[dict]]:
     return worst, rows
 
 
+def _check_flats(sec, solid, rows: list[dict]) -> None:
+    """The sizes of milled flats, measured on the finished solid"""
+    from core.analysis.flats import measure_flats
+
+    got = measure_flats(solid, sec.part)
+    for s in sec.flat_sizes:
+        row = next((r for r in rows if r["text"] == sec.dims[s.dim].raw and r["drove"] == sec.used[s.dim]), None)
+        if row is None:
+            continue
+        m = got[s.cut].get(s.what)
+        ok = m is not None and abs(m - s.target) <= VALUE_TOL
+        row.update(status="PASS" if ok else "FAIL", measured=None if m is None else round(m, 4), basis=f"flat, {s.what}")
+        row.pop("why", None)
+
+
 def verify(res, page=None) -> dict:
     """Strict check of a ConversionResult against its drawing.  Returns a JSON-able dict
     (plus private '_' keys holding arrays for plotting)."""
@@ -366,6 +426,8 @@ def verify(res, page=None) -> dict:
     else:
         out["profile"] = profile_deviation(getattr(sec, "drawn_profile", None), solid, getattr(sec, "intended_shift", 0.0))
         dims = check_dimensions(sec.dims if sec else [], sec.used if sec else {}, solid, section=sec)
+    if getattr(sec, "flat_sizes", None):
+        _check_flats(sec, res.solid, dims)
     out["dimensions"] = dims
     n = {s: sum(1 for r in dims if r["status"] == s) for s in ("PASS", "CHECK", "FAIL", "UNVERIFIED")}
     out["dimension_summary"] = n
@@ -385,24 +447,60 @@ def verify(res, page=None) -> dict:
         }
     else:
         out["mass"] = {"status": "UNVERIFIED", "model_kg": mass_model, "drawing_kg": stated}
+    # A model that is shorter than the lengths printed for it was built from a part of the view, or from a detail.
+    ends = _face_ends(solid)
+    length = ends[-1] - ends[0] if ends else 0.0
+    longer = (
+        [
+            r["text"]
+            for r, d in zip(dims, [d for d in sec.dims if _measurable(d)], strict=False)
+            if r["status"] == "UNVERIFIED"
+            and d.parsed.kind == DimKind.LINEAR
+            and d.parsed.upper is not None
+            and not d.parsed.is_reference
+            and d.parsed.value > 1.02 * length + 0.2
+        ]
+        if sec is not None and not getattr(sec, "bore", None)
+        else []
+    )
+    if longer:
+        out["too_short"] = longer
     # Few printed diameters in the model: only a matching weight shows that the right view was read.
     doubt = getattr(sec, "doubt", "")
     if doubt and not (out["mass"]["status"] == "PASS" and out["profile"]["status"] != "FAIL"):
         out["doubt"] = doubt
-    fails = "doubt" in out or out["solid"]["status"] == "FAIL" or out["profile"]["status"] == "FAIL" or n["FAIL"] > 0
+    fails = (
+        len(longer) > 1
+        or "doubt" in out
+        or out["solid"]["status"] == "FAIL"
+        or out["profile"]["status"] == "FAIL"
+        or n["FAIL"] > 0
+    )
     checks = [out["profile"]["status"]]
     if stated is not None:  # a sheet that states no weight is not a doubt about the model
         checks.append(out["mass"]["status"])
-    if not n["PASS"] or n["CHECK"]:
+    if not n["PASS"] or n["CHECK"] or longer:
         checks.append("CHECK")
     if getattr(sec, "measured", 0):  # the model was built from the outline, so agreeing with it proves little
         out["measured"] = sec.measured
         checks.append("CHECK")
     if checks_holes:  # their places and depths were measured in the views
-        out["holes"] = f"{len(sec.part.cuts)} hole(s) or pocket(s) beside the turned shape were measured in the views"
-        checks.append("CHECK")
+        printed = {(q.cut, q.what) for q in getattr(sec, "flat_sizes", [])}
+        said = [i for i, c in enumerate(sec.part.cuts) if c.shape == "flat" and (i, "depth") in printed]
+        said = [i for i in said if {(i, "across"), (i, "from the far side")} & printed]  # built from printed sizes
+        if len(sec.part.cuts) > len(said):
+            left = len(sec.part.cuts) - len(said)
+            out["holes"] = f"{left} hole(s) or pocket(s) beside the turned shape were measured in the views"
+            checks.append("CHECK")
     if getattr(sec, "not_built", ""):
         out["not_built"] = sec.not_built
         checks.append("CHECK")
+    if sec is not None and page is not None and not sec.part.cuts and not getattr(sec, "bore", None):
+        from core.validate.plain_check import holes_left
+
+        left = holes_left(page, solid)
+        if left:
+            out["holes"] = f"Drawn in the end view, but not in the model: {', '.join(left[:6])}"
+            checks.append("CHECK")
     out["verdict"] = "FAIL" if fails else ("PASS" if all(c == "PASS" for c in checks) else "PASS WITH CHECKS")
     return out

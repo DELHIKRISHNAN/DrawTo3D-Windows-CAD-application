@@ -10,7 +10,7 @@ import math
 
 import cadquery as cq
 
-from core.models.recipe import RevolvedPart
+from core.models.recipe import Cut, RevolvedPart
 
 log = logging.getLogger(__name__)
 
@@ -42,6 +42,9 @@ def _cut(solid: cq.Solid, part: RevolvedPart) -> cq.Solid:
     for c in part.cuts:
         if c.shape == "boss":
             continue
+        if c.shape == "flat":
+            solid = solid.cut(_flat(c, z0, z1, max(s.start[1] for s in part.segments)))
+            continue
         a, b = c.start, c.start + c.depth if c.depth else length
         a, b = (a - over if a < 1e-6 else a), (b + over if b > length - 1e-6 else b)  # cut clean through an end face
         a, b = (z0 + a, z0 + b) if c.end == "left" else (z1 - b, z1 - a)
@@ -54,6 +57,24 @@ def _cut(solid: cq.Solid, part: RevolvedPart) -> cq.Solid:
     if len(solids) != 1 or not solids[0].isValid():
         raise BuildError("The holes cut the part into pieces." if len(solids) > 1 else "The holes leave no valid body.")
     return solids[0]
+
+
+def _flat(c: Cut, z0: float, z1: float, radius: float) -> cq.Solid:
+    """What the milling cutter takes away: an outline across the flat, drawn along it"""
+    away, over = radius + 5, 1.0
+    way = [(c.size - c.bevel - (over if c.bevel else 0), -over)]  # (distance from the axis, depth from the end)
+    way += [(c.size, c.bevel)] if c.bevel else []
+    if c.relief:
+        way += [(c.size, c.relief_depth), (c.size + c.relief, c.relief_depth), (c.size + c.relief, c.depth)]
+    else:
+        way.append((c.size, c.depth))
+    way += [(away, c.depth), (away, -over)]
+    up = c.end == "left"
+    plane = cq.Plane(origin=(0, 0, z0 if up else z1), xDir=(c.x, c.y, 0), normal=(c.y, -c.x, 0) if up else (-c.y, c.x, 0))
+    side = 1 if plane.toWorldCoords((0, 1)).z > plane.origin.z else -1
+    inward = 1 if up else -1
+    points = [(s, t * side * inward) for s, t in way]
+    return cq.Workplane(plane).polyline(points).close().extrude(away, both=True).val()
 
 
 def build_bore(part: RevolvedPart) -> cq.Solid:

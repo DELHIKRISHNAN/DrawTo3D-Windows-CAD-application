@@ -41,7 +41,7 @@ from core.models.recipe import PartFamily
 from core.validate.drawing_check import STATUS_TEXT
 
 log = logging.getLogger(__name__)
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.16.0"
 PICTURES = " ".join(f"*{e}" for e in sorted(RASTER_EXTENSIONS))
 OPEN_FILTER = (
     f"Drawings (*.pdf *.dxf *.dwg {PICTURES});;PDF (*.pdf);;DXF/DWG (*.dxf *.dwg);;Scanned pictures ({PICTURES});;All files (*)"
@@ -532,8 +532,8 @@ class MainWindow(QMainWindow):
                 f"max deviation {cm['max_deviation_mm']:.2e} mm → {'PASS' if cm['pass'] else 'FAIL'}"
             )
         lines.append(f"Time: {res.timings.get('total', 0):.1f} s")
-        notes = res.recipe.revolved.notes if res.recipe.revolved else []
-        info = res.recipe.revolved.info if res.recipe.revolved else []
+        notes = res.recipe.notes
+        info = list(res.recipe.info)
         lines += info
         for line in lines:
             log.info(line)
@@ -555,11 +555,12 @@ class MainWindow(QMainWindow):
                     self.part_dialog()
                 else:
                     self._after_job = self.part_dialog
-        elif res.suggested:
+        elif res.suggested and check["verdict"] != "PASS":
             box = QMessageBox(QMessageBox.Warning, "Model made from measured sizes", text, QMessageBox.Ok, self)
-            fix = box.addButton("Correct the sizes…", QMessageBox.ActionRole)
+            turned = res.recipe.revolved is not None  # the form knows turned parts only
+            fix = box.addButton("Correct the sizes…", QMessageBox.ActionRole) if turned else None
             box.exec()
-            if box.clickedButton() is fix:
+            if turned and box.clickedButton() is fix:
                 if self._job is None:
                     self.part_dialog()
                 else:
@@ -719,13 +720,9 @@ class MainWindow(QMainWindow):
         QTreeWidgetItem(root, ["Views", "section view found" if has_section else "no section view label found"])
         QTreeWidgetItem(root, ["Dimensions", f"{self.dim_table.rowCount()} found (see Dimensions panel)"])
         res = getattr(self, "last_conversion", None)
-        if (
-            res is not None
-            and Path(res.recipe.source_drawing).resolve() == Path(self.document.source_path).resolve()
-            and res.recipe.revolved
-        ):
+        if res is not None and Path(res.recipe.source_drawing).resolve() == Path(self.document.source_path).resolve():
             faces = res.checks.get("faces", {})
-            QTreeWidgetItem(root, ["Model", "revolved, " + ", ".join(f"{n} {k}" for k, n in faces.items())])
+            QTreeWidgetItem(root, ["Model", f"{res.recipe.family.value}, " + ", ".join(f"{n} {k}" for k, n in faces.items())])
         else:
             QTreeWidgetItem(root, ["Model", "not built yet"])
         root.setExpanded(True)

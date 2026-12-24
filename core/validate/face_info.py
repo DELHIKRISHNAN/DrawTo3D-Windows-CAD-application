@@ -50,10 +50,10 @@ def describe_faces(solid: cq.Shape, dimension_use: list[dict] | None = None, axi
     p0, d = axis if axis is not None else find_axis(solid)
     measures = measure_faces(solid) if axis is None else _measure_with_axis(solid, p0, d)
     faces = solid.Faces()
-    plane_z = sorted({round(m.z, 6) for m, f in zip(measures, faces, strict=True) if m.kind == "plane" and not _is_section(f, d)})
+    plane_z = sorted({round(m.z, 6) for m, f in zip(measures, faces, strict=True) if m.kind == "plane" and not m.upright})
     out: list[FaceInfo] = []
     for i, (m, f) in enumerate(zip(measures, faces, strict=True)):
-        if m.kind == "plane" and _is_section(f, d):
+        if m.kind == "plane" and _is_section(f, p0, d):
             out.append(FaceInfo(i, "section", "Section cut face", [("Area", f"{f.Area():.2f} mm²")], group="Section cut face"))
             continue
         out.append(_describe(i, m, plane_z, dimension_use))
@@ -72,11 +72,14 @@ def _measure_with_axis(solid, p0, d) -> list[FaceMeasure]:
         rm.find_axis = orig
 
 
-def _is_section(face: cq.Face, axis_dir: np.ndarray) -> bool:
+def _is_section(face: cq.Face, p0: np.ndarray, axis_dir: np.ndarray) -> bool:
+    """A plane through the axis: only cutting the part open makes one"""
     if face.geomType() != "PLANE":
         return False
     n = np.array(face.normalAt().toTuple())
-    return abs(float(n @ axis_dir)) < 1e-6  # a plane containing the axis direction
+    if abs(float(n @ axis_dir)) > 1e-6:
+        return False
+    return abs(float((np.array(face.Center().toTuple()) - p0) @ n)) < 1e-6
 
 
 def _match(dimension_use, kinds, value) -> list[str]:
@@ -100,6 +103,12 @@ def _describe(i: int, m: FaceMeasure, plane_z: list[float], dimension_use) -> Fa
             ("Axial extent", zr),
         ]
         dims = _match(dimension_use, ("diameter",), dia)
+    elif m.kind == "plane" and m.upright:
+        title = "Side face"
+        height = m.z_max - m.z_min
+        rows = [("Height", f"{_f(height)} mm"), ("Length", f"{_f(m.area / height if height else 0)} mm"), ("From … to", zr)]
+        dims = _match(dimension_use, ("linear",), height)
+        dims += [x for x in _match(dimension_use, ("linear",), round(m.area / height, 6) if height else 0) if x not in dims]
     elif m.kind == "plane":
         title = f"Plane at z = {m.z:+.3f}"
         rows = [("Axial position", f"z = {m.z:+.4f} mm"), ("Radial extent", rr)]

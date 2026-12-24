@@ -8,7 +8,7 @@ exactly as printed (`24.44 0/-0.5` is 24.44 in the model); where the sheet print
 (`54.98/54.96`) the middle, 54.97, is suggested. You can choose any other size inside the limits. Anything the drawing does not state is
 listed for review instead of being guessed silently.
 
-**Status (v0.14.0):**
+**Status (v0.16.0):**
 - Revolved parts (shafts, bushes, pulleys) from a dimensioned **section view** work end to end.
 - The built model opens in an interactive 3D viewer. Click any surface to see its values and
   the drawing dimension that produced it.
@@ -29,14 +29,20 @@ listed for review instead of being guessed silently.
 - Holes beside the axis and hexagon sockets are cut when the views show their size, place and depth; those that are left out
   are listed. Either way the model is never a clean pass: the app asks you to compare them with the sheet.
 - Coarse or worn scans: circles are found also when they are broken into pieces, numbers are read in every direction, and
-  rings and **grooved belt pulleys** are built from the sizes and callouts printed on the sheet (marked not checked).
+  rings and **grooved belt pulleys** are built from the sizes and callouts printed on the sheet.
 - Parts whose flange, body and bore each have an axis of their own.
 - **Convert a folder…** converts every drawing in a folder and lists which ones need a look, and why.
 - Of an assembly, the one part whose section was read is built, and the app says so.
-- Not read reliably: prismatic parts, coarse or worn scans, and drawings pasted into a PDF as a small picture. These lead to the questions or the form above; the app does not guess.
+- **Plates, blocks and discs** drawn as a plan with a front and a side view are built level by level: steps, holes, slots,
+  ribs, bevels and rounded edges. The finished model is then laid over all three views and checked against them.
+- **Flats milled on a sleeve** are cut when the end view and a side view (PDF with real lines) show their size and depth.
+- On scans the hatched section is measured from the picture itself, and belt grooves are built from their callouts when
+  the drawn grooves agree.
+- A model that is shorter than the lengths printed on the sheet fails the check.
+- Not read reliably: plates without three matching views, coarse or worn scans, and drawings pasted into a PDF as a small picture. These lead to the questions or the form above; the app does not guess.
 - Scanned drawings (picture PDFs, PNG, JPG, TIF, BMP) are read on your computer, see
   [Scanned drawings](#scanned-drawings).
-- Prismatic parts and AI-assist are still to come.
+- AI-assist is still to come.
 
 ## Screenshots
 
@@ -161,6 +167,13 @@ to 0.001 mm; inside the limits but off the printed value is reported),
 and its weight is compared with the one on the sheet (3 %). The verdict is *passed*,
 *passed, please check* (for example when a callout differs from what is drawn) or *failed*.
 Dimensions that could not be tied to a feature are listed as *not checked*, never as passed.
+
+A model that was built from the views instead of a section is checked in another way. Its edges are projected, hidden ones
+included, and laid over the views of the sheet. An edge without a line, a drawn outline that the model does not have, or an
+edge beside its line makes the check *fail*; at 150 dpi it sees shifts from about 0.2 mm on. The numbers read on the sheet
+are then looked for among the sizes of the finished solid. Sizes that were only measured, numbers that fit nothing and
+edges that lie too close together to be told apart are named, and the verdict is then *passed, please check*. A sheet on
+which the model cannot be laid over its views stays *not checked*.
 
 **Detail views.** Enlarged details such as `DETAIL B  SCALE 5:1` or
 `VIEW IN CIRCLE C  SCALE 10:1` are found and placed onto the section, either by matching
